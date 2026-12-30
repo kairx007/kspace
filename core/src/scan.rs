@@ -179,15 +179,19 @@ impl Scan {
             used: usage.used,
             found: self.tree.root().size,
             causes: unreadable.chain(usage.causes.iter().cloned()).collect(),
-            skipped_disks: self
-                .skipped_disks
-                .iter()
-                .map(|&(id, kind)| SkippedDisk {
-                    path: self.tree.path(id),
-                    kind,
-                })
-                .collect(),
+            skipped_disks: self.skipped_disks(),
         })
+    }
+
+    /// Other disks found and left out so far, in any scan at any time.
+    pub fn skipped_disks(&self) -> Vec<SkippedDisk> {
+        self.skipped_disks
+            .iter()
+            .map(|&(id, kind)| SkippedDisk {
+                path: self.tree.path(id),
+                kind,
+            })
+            .collect()
     }
 
     fn apply(&mut self, report: Report) {

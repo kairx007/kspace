@@ -91,6 +91,22 @@ fn unfinished_sample_keeps_growing_without_losing_the_selection() {
 }
 
 #[test]
+fn skipped_disks_are_named_without_a_whole_mac_summary() {
+    let (mut scan, reporter) = Scan::channel(Path::new("/pretend"), 0);
+    let disk = NewEntry {
+        kind: EntryKind::SkippedDisk(DiskKind::External),
+        ..file("Backup", 0)
+    };
+    reporter.entries(EntryId::ROOT, vec![disk]);
+    update_fully(&mut scan);
+
+    let disks = scan.skipped_disks();
+    assert_eq!(disks.len(), 1);
+    assert_eq!(disks[0].path, Path::new("/pretend/Backup"));
+    assert_eq!(disks[0].kind, DiskKind::External);
+}
+
+#[test]
 fn a_folder_finishes_once_everything_inside_it_has() {
     let (mut scan, reporter) = Scan::channel(Path::new("/pretend"), 0);
     let folder = |name: &str| NewEntry {

@@ -38,7 +38,8 @@ impl error::Error for StartError {}
 ///
 /// This is a first version on one thread. It doesn't yet count hard links
 /// once, recognise cloud-only entries, tell the reasons for unreadable folders
-/// apart, stay on one disk, or split large folders into several reports.
+/// apart, stay on one disk, or split large folders into several reports,
+/// and only notices a cancellation between folders.
 pub fn scan(path: &Path) -> Result<Scan, StartError> {
     let failed = |source: io::Error| match source.kind() {
         io::ErrorKind::NotFound => StartError::NotFound(path.into()),
@@ -66,7 +67,9 @@ fn walk(root: PathBuf, reporter: &Reporter) {
         match walk_folder(id, &path, &mut folders, reporter) {
             Ok(()) => reporter.folder_done(id),
             // Deleted since it was listed.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => reporter.folder_done(id),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && id != EntryId::ROOT => {
+                reporter.folder_done(id);
+            }
             Err(error) => reporter.folder_unreadable(
                 id,
                 match error.kind() {
