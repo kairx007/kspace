@@ -9,7 +9,8 @@ use rustix::fs::FileType;
 
 use super::look::{Kind, Look};
 use super::stand_in::{Format, StandIn, from_hex};
-use super::{Result, Unclear};
+use super::{Result, Unclear, is_store};
+use crate::detector::is_file;
 use crate::git::{LINK_LIMIT, is_missing, linked_path, read_file};
 use crate::places::{self, Resolved};
 
@@ -66,6 +67,14 @@ impl<'a> Stores<'a> {
             None => path.clone(),
         };
         Ok(GitFolder { path, store })
+    }
+
+    /// The working folder of a linked worktree, given where git keeps what it
+    /// knows about it. `None` if it isn't there any more, or can't be told.
+    pub(super) fn worktree_of(&self, git_folder: &Path) -> Option<PathBuf> {
+        let link = read_file(&git_folder.join("gitdir"), LINK_LIMIT).ok()?;
+        let link = self.look.resolve(&git_folder.join(text(&link))).ok()?;
+        link.parent().map(Path::to_path_buf)
     }
 
     /// The commit that the repo in a folder is at, if there is one.
@@ -225,9 +234,30 @@ impl<'a> Store<'a> {
     }
 
     fn read_refs(&self) -> Result<Vec<(Vec<u8>, String)>> {
+        let mut refs = self.loose_refs(&self.path)?;
+        // The others were changed since, so they count.
+        let known: HashSet<_> = refs.iter().map(|(name, _)| name.clone()).collect();
+        let packed = optional(&self.path.join("packed-refs"))?.unwrap_or_default();
+        for line in packed.split(|&byte| byte == b'\n') {
+            if line.is_empty() || line.starts_with(b"#") || line.starts_with(b"^") {
+                continue;
+            }
+            let (hash, name) = line.split_at_checked(self.hash * 2).ok_or(Unclear)?;
+            let name = name.strip_prefix(b" ").ok_or(Unclear)?;
+            let hash = self.hash(hash).ok_or(Unclear)?;
+            if !known.contains(name) {
+                refs.push((name.into(), hash));
+            }
+        }
+        refs.sort_unstable();
+        Ok(refs)
+    }
+
+    /// The refs in files of their own.
+    fn loose_refs(&self, git_folder: &Path) -> Result<Vec<(Vec<u8>, String)>> {
         let mut refs = Vec::new();
         let boundaries = self.look.mac.boundaries(&self.path);
-        let mut waiting = vec![(self.path.join("refs"), b"refs".to_vec())];
+        let mut waiting = vec![(git_folder.join("refs"), b"refs".to_vec())];
         while let Some((folder, name)) = waiting.pop() {
             for entry in self.look.list(&boundaries, &folder, false)? {
                 let path = folder.join(&entry.name);
@@ -246,21 +276,6 @@ impl<'a> Store<'a> {
                 }
             }
         }
-        // The others were changed since, so they count.
-        let known: HashSet<_> = refs.iter().map(|(name, _)| name.clone()).collect();
-        let packed = optional(&self.path.join("packed-refs"))?.unwrap_or_default();
-        for line in packed.split(|&byte| byte == b'\n') {
-            if line.is_empty() || line.starts_with(b"#") || line.starts_with(b"^") {
-                continue;
-            }
-            let (hash, name) = line.split_at_checked(self.hash * 2).ok_or(Unclear)?;
-            let name = name.strip_prefix(b" ").ok_or(Unclear)?;
-            let hash = self.hash(hash).ok_or(Unclear)?;
-            if !known.contains(name) {
-                refs.push((name.into(), hash));
-            }
-        }
-        refs.sort_unstable();
         Ok(refs)
     }
 
@@ -361,7 +376,12 @@ impl<'a> Store<'a> {
         let mut found = [path, with_ending.into()].into_iter();
         let found = found.find_map(|path| places::resolve(&path, self.look.mac));
         match found {
-            Some(Resolved::Local(path)) => goes_too(&path),
+            Some(Resolved::Local(path)) => {
+                // A bundle is a file.
+                let is_repo = is_store(&path) || is_store(&path.join(".git")) || is_file(&path);
+                let is_linked = is_file(&path.join(".git"));
+                goes_too(&path) || !(is_repo || is_linked)
+            }
             Some(Resolved::OnShare(_)) => false,
             Some(Resolved::Hidden(_)) | None => true,
         }
@@ -431,6 +451,11 @@ impl<'a> Store<'a> {
         if let Head::Commit(hash) = self.head_at(&git_folder.join("HEAD"))? {
             held.push(hash);
         }
+        // Refs of its own, as while looking for the commit with a mistake.
+        if git_folder != self.path && git_folder.join("refs").symlink_metadata().is_ok() {
+            let refs = self.loose_refs(git_folder)?.into_iter();
+            held.extend(refs.map(|(_, hash)| hash));
+        }
         // Changes that git put away while it rebases or merges.
         for file in [
             "rebase-merge/autostash",
@@ -466,30 +491,11 @@ impl<'a> Store<'a> {
         Ok(folders)
     }
 
-    /// The linked worktrees that exist, or may exist on a disk that isn't
-    /// attached.
+    /// Where git keeps what it knows about each linked worktree.
     pub(super) fn worktrees(&self) -> Result<Vec<PathBuf>> {
-        let mut worktrees = Vec::new();
-        for folder in self.git_folders()? {
-            if folder == self.path {
-                continue;
-            }
-            let link = folder.join(text(&read_file(&folder.join("gitdir"), LINK_LIMIT)?));
-            let path = link.parent().ok_or(Unclear)?;
-            if !self.look.mac.is_local(path) {
-                worktrees.push(path.into());
-                continue;
-            }
-            let may_be_away = || {
-                path.starts_with(self.look.mac.root().join("Volumes"))
-                    || folder.join("locked").symlink_metadata().is_ok()
-            };
-            match link.symlink_metadata() {
-                Err(error) if is_missing(&error) && !may_be_away() => {}
-                _ => worktrees.push(self.look.resolve(path).unwrap_or(path.into())),
-            }
-        }
-        Ok(worktrees)
+        let mut folders = self.git_folders()?;
+        folders.retain(|folder| *folder != self.path);
+        Ok(folders)
     }
 
     /// How many commits of each branch, and of anything else for `None`, are

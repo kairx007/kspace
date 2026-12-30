@@ -111,7 +111,7 @@ fn warnings_with(path: &Path, mac: &Mac, programs: &dyn Programs, means: &Means)
             let stores = Stores::new(&look);
             Ok::<_, Unclear>(Check::new(&stores, path).run())
         });
-        // Even a repo that makes this crash is only one that isn't understood.
+        // Even a repo that makes this panic is only one that isn't understood.
         check.join().unwrap_or(Err(Unclear))
     })
     .unwrap_or_else(|_| vec![unchecked()])
@@ -269,8 +269,10 @@ impl<'s, 'a> Check<'s, 'a> {
         if !refs.only_commits {
             self.unclear(name);
         }
-        // These stop working, and what was staged in them is lost.
-        if store.worktrees()?.iter().any(|tree| !goes_too(tree)) {
+        // Others stop working, and what was staged in them is lost. One that
+        // isn't where it was may have been moved.
+        let mut worktrees = store.worktrees()?.into_iter();
+        if !worktrees.all(|tree| self.stores.worktree_of(&tree).is_some_and(|p| goes_too(&p))) {
             self.unclear(name);
         }
         if !has_working_folder {
@@ -284,8 +286,15 @@ impl<'s, 'a> Check<'s, 'a> {
     /// Reports what is lost with a working folder that is in the item.
     fn working(&mut self, finder: &mut Finder<'_, 'a>, working: &Path, git: &GitFolder) {
         self.files(finder, working, git, Path::new(""));
-        let store_stays = !self.ways.iter().any(|way| git.store.starts_with(way));
-        if git.path != git.store && store_stays {
+        if self.ways.iter().any(|way| git.store.starts_with(way)) {
+            // The rest is reported with its store.
+            return;
+        }
+        if self.goes_with_worktree(&git.store) {
+            if self.store(&git.store, working, true).is_err() {
+                self.unclear(working);
+            }
+        } else if git.path != git.store {
             // Its branches stay in the repo it is linked to, but not where it
             // was if that is on none of them.
             let store = self.stores.open(&git.store);
@@ -296,6 +305,19 @@ impl<'s, 'a> Check<'s, 'a> {
             });
             self.add(working, work.unwrap_or(UnsavedWork::Unchecked));
         }
+    }
+
+    /// Whether a store outside the item is that of a submodule in a linked
+    /// worktree in the item. Git keeps it in the repo of the worktree, but
+    /// clears it away once the worktree is gone.
+    fn goes_with_worktree(&self, store: &Path) -> bool {
+        let mut around = store.ancestors().skip(1);
+        let worktree = around.find(|folder| folder.join("commondir").symlink_metadata().is_ok());
+        worktree.is_some_and(|git_folder| {
+            let place = self.stores.worktree_of(git_folder);
+            // If that isn't known, it may be.
+            place.is_none_or(|place| self.ways.iter().any(|way| place.starts_with(way)))
+        })
     }
 
     /// Reports what is lost of the repos that the item is a part of.
@@ -352,13 +374,6 @@ impl<'s, 'a> Check<'s, 'a> {
         let Ok(store) = self.stores.open(&git.store) else {
             return self.unclear(working);
         };
-        if inside.as_os_str().is_empty() && store.is_bare() {
-            // Only leads to a repo without a working folder.
-            match git.path.join("index").symlink_metadata() {
-                Err(error) if is_missing(&error) => return,
-                _ => {}
-            }
-        }
         let files = finder.find(&store, working, &git.path, inside);
         let Files {
             uncommitted,
