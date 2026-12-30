@@ -1,8 +1,12 @@
 //! The `tui` seam: press keys and check the text on an in-memory screen, with
-//! sample data behind the `core` interface.
+//! sample data behind the `core` interface. The tests at the end go through both
+//! crates, with a real temporary folder instead.
 
 use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, Permissions};
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -738,18 +742,16 @@ fn a_big_folder_catches_up_by_itself_and_at_once_when_the_scan_ends() {
 #[test]
 fn the_summary_explains_unaccounted_space_and_names_skipped_disks() {
     let mut screen = Screen::sized(sample::whole_mac(), 90, 32);
+    screen.press('k');
     let text = screen.text();
-    let progress = "partly unreadable: 20 items, 160.0 GB found, 40.0 GB unaccounted ";
+    let progress = "partly unreadable: 24 items, 160.0 GB found, 40.0 GB unaccounted ";
     assert!(text.contains(progress), "{text}");
 
     let mut screen = Screen::sized(sample::whole_mac(), 72, 32);
-    screen.draw();
-
-    screen.press('s');
 
     let expected = [
         "Summary of /",
-        "Scan finished, partly unreadable: 20 items, 160.0 GB found, 40.0 GB",
+        "Scan finished, partly unreadable: 24 items, 160.0 GB found, 40.0 GB",
         "unaccounted",
         "Used: 200.0 GB, as reported by macOS",
         "Found: at least 160.0 GB",
@@ -767,6 +769,9 @@ fn the_summary_explains_unaccounted_space_and_names_skipped_disks() {
         "  /Volumes/Team Share: network disk",
         "  /Volumes/Installer: disk image",
         "",
+        "Skipped macOS volumes",
+        "  /System/Volumes/Hardware",
+        "",
         "Full Disk Access",
         "  macOS keeps apps without Full Disk Access out of some folders. To",
         "  grant it:",
@@ -774,6 +779,8 @@ fn the_summary_explains_unaccounted_space_and_names_skipped_disks() {
         "  2. Turn it on for your terminal app.",
         "  3. Quit and reopen the terminal app, then run kspace again.",
         "  Using sudo doesn't get around this.",
+        "  Some folders may stay blocked, because macOS opens them only to",
+        "  Apple's own programs.",
     ];
     let text = screen.text();
     for (row, expected) in text.lines().zip(expected) {
@@ -790,6 +797,7 @@ fn the_summary_closes_on_the_same_entry() {
         KeyCode::Char('h'),
     ] {
         let mut screen = Screen::new(sample::whole_mac());
+        screen.press('j');
         screen.text();
         screen.press('j');
         let before = screen.text();
@@ -804,7 +812,7 @@ fn the_summary_closes_on_the_same_entry() {
     }
 
     let mut screen = Screen::new(sample::whole_mac());
-    screen.press('s');
+    screen.draw();
     screen.press('q');
     assert!(screen.app.should_quit());
 }
@@ -827,8 +835,6 @@ fn mac(found: u64, used: u64, causes: Vec<Cause>, disks: usize) -> Scan {
 fn finding_more_than_macos_reports_is_explained() {
     let causes = vec![Cause::Snapshots { count: 1 }];
     let mut screen = Screen::new(mac(9_000_000_000, 8_000_000_000, causes, 0));
-    screen.text();
-    screen.press('s');
 
     let text = screen.text();
 
@@ -844,8 +850,6 @@ fn finding_more_than_macos_reports_is_explained() {
 #[test]
 fn unaccounted_space_without_a_known_cause_says_so() {
     let mut screen = Screen::new(mac(1_000, 3_000, vec![], 0));
-    screen.text();
-    screen.press('s');
 
     let text = screen.text();
 
@@ -860,12 +864,11 @@ fn a_long_summary_scrolls_in_any_window() {
         .map(|n| Cause::SystemVolume {
             name: format!("volume-{n}\u{1b}[31m"),
             size: 1_000,
+            path: None,
         })
         .collect::<Vec<_>>();
     for (width, height) in [(60, 16), (20, 5), (60, 1), (8, 2), (1, 1)] {
         let mut screen = Screen::sized(mac(1, 2, causes.clone(), 40), width, height);
-        screen.draw();
-        screen.press('s');
         let first = screen.text();
         let mut seen = first.clone();
         for _ in 0..600 {
@@ -898,15 +901,18 @@ fn the_summary_of_any_scan_lists_skipped_disks_and_unreadable_folders() {
         new_entry("folder", EntryKind::Folder, 0),
         new_entry("nas", EntryKind::SkippedDisk(DiskKind::Network), 0),
         new_entry("odd", EntryKind::SkippedDisk(DiskKind::Other), 0),
+        new_entry("vm", EntryKind::SkippedDisk(DiskKind::SystemVolume), 0),
     ];
     let folder = reporter.entries(EntryId::ROOT, entries)[0];
     let mut screen = Screen::sized(scan, 72, 24);
     let text = screen.text();
     assert!(text.contains(" nas  network disk, skipped "), "{text}");
+    assert!(text.contains(" vm  macOS volume, skipped "), "{text}");
     screen.press('s');
     let text = screen.text();
     assert!(text.contains("  /files/nas: network disk"), "{text}");
     assert!(text.contains("  /files/odd: another disk"), "{text}");
+    assert!(text.contains("  /files/vm "), "{text}");
     assert!(
         text.contains("Scan the whole Mac with \"kspace /\""),
         "{text}"
@@ -921,7 +927,7 @@ fn the_summary_of_any_scan_lists_skipped_disks_and_unreadable_folders() {
     reporter.folder_done(folder);
     screen.wait_for("  2 folders that need Full Disk Access");
     screen.wait_for("System Settings > Privacy & Security");
-    screen.wait_for("Scanning… 5 items");
+    screen.wait_for("Scanning… 6 items");
 }
 
 #[test]
@@ -934,4 +940,120 @@ fn a_whole_mac_scan_says_when_unaccounted_space_is_known() {
     drop(reporter);
     let text = screen.text();
     assert!(text.contains("needs a scan that finished"), "{text}");
+}
+
+#[test]
+fn the_summary_opens_by_itself_only_if_no_key_was_pressed() {
+    let usage = || {
+        Some(MacUsage {
+            used: 1,
+            causes: vec![],
+        })
+    };
+    let (scan, reporter) = Scan::channel(Path::new("/"), 0);
+    let mut screen = Screen::new(scan);
+    assert!(!screen.text().contains("Summary of /"));
+    reporter.folder_done(EntryId::ROOT);
+    reporter.finish(usage());
+    assert!(screen.text().contains("Summary of /"));
+    // Once closed, it stays closed.
+    screen.press('s');
+    assert!(!screen.text().contains("Summary of /"));
+
+    // Any key counts, even one that does nothing.
+    for key in ['j', 'x'] {
+        let (scan, reporter) = Scan::channel(Path::new("/"), 0);
+        let mut screen = Screen::new(scan);
+        screen.press(key);
+        reporter.folder_done(EntryId::ROOT);
+        reporter.finish(usage());
+        assert!(!screen.text().contains("Summary of /"));
+        screen.press('s');
+        assert!(screen.text().contains("Summary of /"));
+    }
+}
+
+#[test]
+fn only_a_finished_scan_of_the_whole_mac_opens_the_summary() {
+    let (failed, reporter) = Scan::channel(Path::new("/"), 0);
+    drop(reporter);
+    for scan in [failed, sample::folder()] {
+        assert!(!Screen::new(scan).text().contains("Summary of /"));
+    }
+}
+
+#[test]
+fn keys_work_while_more_results_are_waiting_than_can_be_taken_in() {
+    let (scan, reporter) = half_scanned();
+    let mut screen = Screen::new(scan);
+    for _ in 0..1_000 {
+        let batch = vec![new_entry("file", EntryKind::File, 1); 1_000];
+        reporter.entries(EntryId::ROOT, batch);
+    }
+
+    assert!(screen.text().contains("Scanning…"));
+    screen.assert_selected("folder/");
+    screen.press('l');
+    let text = screen.text();
+    assert!(text.contains("/files/folder "), "{text}");
+    screen.press('q');
+
+    assert!(screen.app.should_quit());
+    let text = screen.text();
+    assert!(!text.contains("1,000,001 items"), "all taken in\n{text}");
+}
+
+#[test]
+fn exploring_a_real_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let write = |path: &str, megabytes: usize| {
+        let path = temp.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = File::create(path).unwrap();
+        file.write_all(&vec![1; megabytes * 1_000_000]).unwrap();
+        // So that macOS has settled how much space it takes.
+        file.sync_all().unwrap();
+    };
+    write("shop/node_modules/react/index.js", 3);
+    write("shop/node_modules/lodash.js", 2);
+    write("shop/app.js", 1);
+    write("movie.mov", 4);
+    fs::create_dir(temp.path().join("locked")).unwrap();
+    let lock = |mode| fs::set_permissions(temp.path().join("locked"), Permissions::from_mode(mode));
+    lock(0o000).unwrap();
+
+    let mut screen = Screen::sized(kspace_core::scan(temp.path()).unwrap(), 100, 12);
+    screen.wait_for("Scan finished, partly unreadable: 8 items, 10.0 MB found ");
+    // So that the temporary folder can be removed.
+    lock(0o700).unwrap();
+
+    screen.assert_names(&["shop/", "movie.mov", "locked/"]);
+    let text = screen.text();
+    assert!(text.contains(">   6.0 MB "), "{text}");
+    assert!(text.contains("locked/  no permission"), "{text}");
+    assert!(text.contains("At least 10.0 MB"), "{text}");
+
+    screen.press('l');
+    screen.assert_names(&["node_modules/", "app.js"]);
+    screen.press('l');
+    screen.assert_names(&["react/", "lodash.js"]);
+    screen.press('j');
+    screen.assert_selected("lodash.js");
+    let text = screen.text();
+    assert!(text.contains("/shop/node_modules "), "{text}");
+    assert!(text.contains("Total 5.0 MB"), "{text}");
+
+    screen.press('h');
+    screen.assert_selected("node_modules/");
+    screen.press('h');
+    screen.assert_selected("shop/");
+    screen.press('s');
+    let text = screen.text();
+    assert!(text.contains("Found: at least 10.0 MB"), "{text}");
+    assert!(
+        text.contains("1 folder without permission to read"),
+        "{text}"
+    );
+    screen.press('q');
+    assert!(screen.app.should_quit());
 }

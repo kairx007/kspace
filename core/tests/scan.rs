@@ -7,7 +7,9 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::Command;
 
-use kspace_core::{Entry, EntryId, EntryKind, Scan, ScanState, StartError, Unreadable, scan};
+use kspace_core::{
+    Cause, Entry, EntryId, EntryKind, Scan, ScanState, StartError, Unreadable, scan,
+};
 
 fn child<'a>(scan: &'a Scan, folder: &Entry, name: &str) -> Entry<'a> {
     scan.tree()
@@ -158,6 +160,11 @@ fn an_unreadable_folder_is_marked_and_the_scan_continues() {
     let root = scan.tree().root();
     let locked = child(&scan, &root, "locked");
     assert_eq!(locked.unreadable, Some(Unreadable::Permission));
+    let expected = Cause::UnreadableFolders {
+        reason: Unreadable::Permission,
+        count: 1,
+    };
+    assert_eq!(scan.unreadable_folders(), [expected]);
     assert!(locked.finished);
     assert!(root.unreadable_inside);
     for name in ["before", "zafter"] {

@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{env, thread};
@@ -15,6 +15,7 @@ use kspace_tui::{App, run};
 use rustix::process::setsid;
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{Winsize, tcgetattr, tcsetwinsize};
+use tempfile::TempDir;
 
 const BEFORE: &str = "$ typed before kspace";
 
@@ -70,8 +71,12 @@ impl Pty {
     }
 
     fn start(&self, command: &mut Command) -> Child {
+        self.start_with(command, self.device.try_clone().unwrap())
+    }
+
+    fn start_with(&self, command: &mut Command, stdin: impl Into<Stdio>) -> Child {
         let device = || self.device.try_clone().unwrap();
-        command.stdin(device()).stdout(device()).stderr(device());
+        command.stdin(stdin).stdout(device()).stderr(device());
         // Cuts the program off from the terminal the tests run in. It isn't
         // given this one as its own, because macOS would then close it when the
         // program ends.
@@ -117,7 +122,7 @@ impl Pty {
         assert_eq!(settings(&self.device), self.settings);
         let text = self.text();
         assert!(text.starts_with(BEFORE), "{text}");
-        assert!(!text.contains("6.2 GB"), "{text}");
+        assert!(!text.contains("Scan"), "{text}");
         let parser = self.screen.lock().unwrap();
         let screen = parser.screen();
         assert!(!screen.alternate_screen());
@@ -149,18 +154,69 @@ fn wait(mut child: Child) -> ExitStatus {
     }
 }
 
-#[test]
-fn quitting_leaves_the_terminal_as_it_was() {
+fn kspace() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_kspace"))
+}
+
+/// A folder holding `photos/beach.jpg`, of 3 MB.
+fn photos() -> TempDir {
+    let folder = tempfile::tempdir().unwrap();
+    fs::create_dir(folder.path().join("photos")).unwrap();
+    let beach = File::create(folder.path().join("photos/beach.jpg")).unwrap();
+    (&beach).write_all(&vec![1; 3_000_000]).unwrap();
+    // So that macOS has settled how much space it takes.
+    beach.sync_all().unwrap();
+    folder
+}
+
+/// Browses [`photos`] and quits, checking the terminal before and after.
+fn explore(command: &mut Command) {
     let mut pty = Pty::new();
-    let child = pty.start(&mut Command::new(env!("CARGO_BIN_EXE_kspace")));
-    pty.wait_for("6.2 GB");
+    let child = pty.start(command);
+    pty.wait_for("Scan finished: 2 items, 3.0 MB found");
+    pty.wait_for("photos/");
     pty.assert_taken_over();
 
+    pty.press('l');
+    pty.wait_for("beach.jpg");
     pty.press('q');
 
     assert!(wait(child).success());
     let text = pty.assert_restored();
     assert_eq!(text, format!("{BEFORE}\n$ typed after"));
+}
+
+#[test]
+fn kspace_scans_the_current_folder() {
+    explore(kspace().current_dir(photos().path()));
+}
+
+#[test]
+fn kspace_with_a_path_scans_that_folder() {
+    let folder = photos();
+    explore(kspace().arg(folder.path()));
+    // Relative to the current folder, even if it looks like an option.
+    fs::rename(folder.path().join("photos"), folder.path().join("-odd")).unwrap();
+    fs::create_dir(folder.path().join("-odd/photos")).unwrap();
+    fs::rename(
+        folder.path().join("-odd/beach.jpg"),
+        folder.path().join("-odd/photos/beach.jpg"),
+    )
+    .unwrap();
+    explore(kspace().current_dir(folder.path()).args(["--", "-odd"]));
+}
+
+#[test]
+fn quitting_does_not_wait_for_a_running_scan() {
+    let mut pty = Pty::new();
+    // Never triggered, so the scan never ends by itself.
+    let child = pty.start(&mut crash_example("interface", Path::new("/nowhere")));
+    pty.wait_for("Scanning…");
+
+    pty.press('q');
+
+    assert!(wait(child).success());
+    pty.assert_restored();
 }
 
 #[test]
@@ -221,6 +277,20 @@ fn a_crash_after_one_in_the_background_reports_both() {
     let text = pty.assert_restored();
     assert!(text.contains("scanner crashed on purpose"), "{text}");
     assert!(text.contains("index out of bounds"), "{text}");
+}
+
+#[test]
+fn a_terminal_without_a_keyboard_is_an_error() {
+    let mut pty = Pty::new();
+    let folder = tempfile::tempdir().unwrap();
+    let child = pty.start_with(kspace().arg(folder.path()), Stdio::null());
+
+    assert_eq!(wait(child).code(), Some(1));
+    let text = pty.assert_restored();
+    assert!(
+        text.contains("kspace: the terminal can't be used"),
+        "{text}"
+    );
 }
 
 /// Runs [`crashing_kspace`] on its own, so that nothing in kspace itself has

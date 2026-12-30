@@ -39,7 +39,20 @@ pub fn whole_mac() -> Scan {
                 vec![folder_of("Xcode.app", vec![file("Xcode", 30 * GB)])],
             ),
             folder_of("Library", vec![file("Caches.db", 10 * GB)]),
-            folder_of("System", vec![file("Library.dylib", 15 * GB)]),
+            folder_of(
+                "System",
+                vec![
+                    file("Library.dylib", 15 * GB),
+                    folder_of(
+                        "Volumes",
+                        ["Hardware", "Preboot", "VM"]
+                            .map(|name| {
+                                entry(name, EntryKind::SkippedDisk(DiskKind::SystemVolume), 0)
+                            })
+                            .into(),
+                    ),
+                ],
+            ),
             folder_of(
                 "Users",
                 vec![folder_of(
@@ -78,10 +91,12 @@ pub fn whole_mac() -> Scan {
             Cause::SystemVolume {
                 name: "Preboot".into(),
                 size: 8 * GB,
+                path: Some("/System/Volumes/Preboot".into()),
             },
             Cause::SystemVolume {
                 name: "VM".into(),
                 size: 4 * GB,
+                path: Some("/System/Volumes/VM".into()),
             },
         ],
     }));

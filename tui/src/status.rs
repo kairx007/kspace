@@ -5,12 +5,14 @@ use kspace_core::{DiskKind, Entry, EntryKind, Scan, ScanState, Unreadable};
 use crate::text;
 
 /// How to let kspace read folders that macOS privacy protection blocks.
-pub(crate) const FULL_DISK_ACCESS: [&str; 5] = [
+pub(crate) const FULL_DISK_ACCESS: [&str; 6] = [
     "macOS keeps apps without Full Disk Access out of some folders. To grant it:",
     "1. Open System Settings > Privacy & Security > Full Disk Access.",
     "2. Turn it on for your terminal app.",
     "3. Quit and reopen the terminal app, then run kspace again.",
     "Using sudo doesn't get around this.",
+    // Nothing tells such folders apart from those that it does open.
+    "Some folders may stay blocked, because macOS opens them only to Apple's own programs.",
 ];
 
 /// One line about the scan as a whole.
@@ -105,6 +107,7 @@ pub(crate) fn disk(kind: DiskKind) -> &'static str {
         DiskKind::External => "external disk",
         DiskKind::Network => "network disk",
         DiskKind::DiskImage => "disk image",
+        DiskKind::SystemVolume => "macOS volume",
         DiskKind::Other => "another disk",
     }
 }

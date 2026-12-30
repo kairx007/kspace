@@ -97,8 +97,12 @@ pub(crate) enum Boundary {
     /// Already in this scan under its other path.
     Repeated,
     Skip(DiskKind),
-    /// Another disk whose kind is up to [`Mac::disk_kind`], given its device.
-    SkipDevice(String),
+    /// Another disk, of the kind that [`Mac::disk_kind`] recognises.
+    SkipDevice {
+        device: String,
+        /// The kind if it recognises none.
+        otherwise: DiskKind,
+    },
 }
 
 /// The boundaries inside one scanned folder.
@@ -225,11 +229,19 @@ impl Mac {
         let is_data = mount.path == self.root.join(DATA_VOLUME);
         let for_macos = mount.path.parent() == Some(&self.root.join(SYSTEM_VOLUMES))
             && (!is_data || self.firmlinks.is_empty());
+        let otherwise = if for_macos {
+            DiskKind::SystemVolume
+        } else {
+            DiskKind::Other
+        };
         match mount.device() {
-            _ if for_macos => Boundary::Skip(DiskKind::Other),
             // An attached snapshot, say, which repeats what is on its volume.
-            None => Boundary::Skip(DiskKind::Other),
-            Some(device) if disk != Some(device.disk) => Boundary::SkipDevice(mount.source.clone()),
+            None => Boundary::Skip(otherwise),
+            Some(device) if disk != Some(device.disk) => Boundary::SkipDevice {
+                device: mount.source.clone(),
+                otherwise,
+            },
+            Some(_) if for_macos => Boundary::Skip(otherwise),
             Some(device) if volumes.iter().any(|volume| volume == device.volume) => {
                 Boundary::Skip(DiskKind::Other)
             }
@@ -269,20 +281,19 @@ impl Mac {
         }
     }
 
-    /// What kind of disk a device other than the scanned one is.
-    pub(crate) fn disk_kind(&self, device: &str) -> DiskKind {
-        let Ok(info) = self.diskutil(&["info", "-plist", device]) else {
-            return DiskKind::Other;
-        };
-        let info = info.as_dictionary();
-        let get = |key| info.and_then(|info| info.get(key));
+    /// Whether a device other than the scanned one is an external disk or a
+    /// disk image. `None` if it is neither, or can't be found out.
+    pub(crate) fn disk_kind(&self, device: &str) -> Option<DiskKind> {
+        let info = self.diskutil(&["info", "-plist", device]).ok()?;
+        let info = info.as_dictionary()?;
+        let get = |key| info.get(key);
         let is = |key, value| get(key).and_then(Value::as_boolean) == Some(value);
         if get("BusProtocol").and_then(Value::as_string) == Some("Disk Image") {
-            DiskKind::DiskImage
+            Some(DiskKind::DiskImage)
         } else if is("Internal", false) || is("RemovableMediaOrExternalDevice", true) {
-            DiskKind::External
+            Some(DiskKind::External)
         } else {
-            DiskKind::Other
+            None
         }
     }
 
@@ -335,9 +346,12 @@ impl Mac {
             // Volumes without a role are the user's own.
             let for_macos = !volume.get("Roles")?.as_array()?.is_empty();
             let scanned = boundaries.volumes.iter().any(|scanned| scanned == device);
+            let mut mounts = self.mounts.iter();
+            let attached = mounts.find(|mount| mount.device().is_some_and(|d| d.volume == device));
             (for_macos && !scanned && size > 0).then_some(Cause::SystemVolume {
                 name: volume.get("Name")?.as_string()?.into(),
                 size,
+                path: attached.map(|mount| mount.path.clone()),
             })
         };
         Some(volumes.as_array()?.iter().filter_map(unscanned).collect())
@@ -636,11 +650,24 @@ pub(crate) mod tests {
                 "/usr/sbin/diskutil info -plist /dev/disk5s2",
                 info("Apple Fabric", true),
             ),
+            (
+                "/usr/sbin/diskutil info -plist /dev/disk1s1",
+                info("Apple Fabric", true),
+            ),
+            (
+                "/usr/sbin/diskutil info -plist /dev/disk8s1",
+                info("USB", false),
+            ),
         ]);
         for (path, source, file_system, local) in [
             ("dev", "devfs", "devfs", true),
             ("System/Volumes/VM", "/dev/disk3s6", "apfs", true),
+            ("System/Volumes/Hardware", "/dev/disk1s1", "apfs", true),
+            // Nothing answers about this one.
             ("System/Volumes/xarts", "/dev/disk1s2", "apfs", true),
+            // Not where macOS puts disks, but nothing prevents it.
+            ("System/Volumes/Stick", "/dev/disk8s1", "exfat", true),
+            ("System/Volumes/Share", "//sam@nas/share", "smbfs", false),
             ("System/Volumes/Data/home", "map auto_home", "autofs", false),
             ("Volumes/Backup", "/dev/disk7s1", "exfat", true),
             ("Volumes/Second", "/dev/disk5s2", "apfs", true),
@@ -669,8 +696,11 @@ pub(crate) mod tests {
         assert_eq!(
             skipped(&scan, &pretend.root),
             [
-                ("System/Volumes/VM", DiskKind::Other),
-                ("System/Volumes/xarts", DiskKind::Other),
+                ("System/Volumes/Hardware", DiskKind::SystemVolume),
+                ("System/Volumes/Share", DiskKind::Network),
+                ("System/Volumes/Stick", DiskKind::External),
+                ("System/Volumes/VM", DiskKind::SystemVolume),
+                ("System/Volumes/xarts", DiskKind::SystemVolume),
                 ("Users/sam/Runtimes/iOS", DiskKind::DiskImage),
                 ("Volumes/Backup", DiskKind::External),
                 ("Volumes/Second", DiskKind::Other),
@@ -750,25 +780,53 @@ pub(crate) mod tests {
                 plist("<key>Snapshots</key><array><dict/><dict/></array>"),
             ),
         ]);
-        pretend.attach("nix", "/dev/disk3s20", "apfs", true);
+        for (path, source) in [
+            ("nix", "/dev/disk3s20"),
+            ("System/Volumes/Preboot", "/dev/disk3s2"),
+            ("System/Volumes/Update", "/dev/disk3s4"),
+            ("System/Volumes/VM", "/dev/disk3s6"),
+            ("System/Volumes/xarts", "/dev/disk1s2"),
+            // The name of a cause, but another disk.
+            ("Volumes/Preboot", "/dev/disk7s1"),
+        ] {
+            pretend.attach(path, source, "apfs", true);
+        }
 
         let scan = pretend.scan("");
 
         let summary = scan.summary().unwrap();
         assert_eq!(summary.found, scan.tree().root().size);
-        let volume = |name: &str, size| Cause::SystemVolume {
+        let volume = |name: &str, size, path: Option<&str>| Cause::SystemVolume {
             name: name.into(),
             size,
+            path: path.map(|path| pretend.root.join(path)),
         };
         assert_eq!(
             summary.causes,
             [
                 Cause::Snapshots { count: 2 },
-                volume("Preboot", 9),
-                volume("Recovery", 2),
-                volume("VM", 1),
+                volume("Preboot", 9, Some("System/Volumes/Preboot")),
+                volume("Recovery", 2, None),
+                volume("VM", 1, Some("System/Volumes/VM")),
             ]
         );
+        // Whatever isn't a cause is still named, but nothing is named twice.
+        let mut skipped: Vec<_> = summary
+            .skipped_disks
+            .iter()
+            .map(|disk| disk.path.strip_prefix(&pretend.root).unwrap())
+            .collect();
+        skipped.sort();
+        assert_eq!(
+            skipped,
+            [
+                "System/Volumes/Update",
+                "System/Volumes/xarts",
+                "Volumes/Preboot"
+            ]
+            .map(Path::new)
+        );
+        assert_eq!(scan.skipped_disks().len(), 5);
         // The temporary folder's disk, for want of a pretend one.
         let df = std::process::Command::new("/bin/df")
             .arg("-k")
@@ -816,7 +874,7 @@ pub(crate) mod tests {
         assert_eq!(megabytes(scan.tree().root()), 3);
         assert_eq!(
             skipped(&scan, &pretend.root),
-            [("System/Volumes/Data".to_owned(), DiskKind::Other)]
+            [("System/Volumes/Data".to_owned(), DiskKind::SystemVolume)]
         );
         // Most of it was found through the firmlinks, even so.
         assert_eq!(scan.summary().unwrap().causes, []);
