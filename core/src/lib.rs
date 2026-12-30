@@ -8,11 +8,17 @@
 //! A [`Detector`] recognises one kind of reclaimable item. What it finds is
 //! reported like everything else, and read with [`Scan::reclaimable`].
 
+mod classify;
 mod cloud;
 mod detector;
+mod detectors;
 mod disk;
+mod git;
 mod mac;
+mod memo;
+mod outside;
 mod programs;
+mod protected;
 mod reclaimable;
 mod reporter;
 pub mod sample;

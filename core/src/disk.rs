@@ -3,12 +3,13 @@ use std::ffi::{CStr, OsStr};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::{error, fmt, fs, io, thread};
 
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
 
+use crate::classify::{Classifier, Folder, Listed};
 use crate::cloud;
 use crate::mac::{Boundaries, Boundary, Mac};
 use crate::reporter::{NewEntry, Reporter};
@@ -57,11 +58,19 @@ impl error::Error for StartError {}
 /// attached inside. Scanning `/` covers the whole startup disk, and ends with
 /// a [summary](Scan::summary).
 pub fn scan(path: &Path) -> Result<Scan, StartError> {
+    scan_on(path, Mac::read)
+}
+
+/// Like [`scan`], on a Mac that may be a pretend one.
+pub(crate) fn scan_on(
+    path: &Path,
+    mac: impl FnOnce() -> io::Result<Mac> + Send,
+) -> Result<Scan, StartError> {
     // On its own thread, because it must not download anything and the
     // caller's thread is not ours to restrict.
     let (scan, reporter, root, mac) = thread::scope(|scope| {
         scope
-            .spawn(|| start(path))
+            .spawn(|| start(path, mac))
             .join()
             .expect("starting a scan doesn't panic")
     })?;
@@ -69,7 +78,10 @@ pub fn scan(path: &Path) -> Result<Scan, StartError> {
     Ok(scan)
 }
 
-fn start(path: &Path) -> Result<(Scan, Reporter, PathBuf, Mac), StartError> {
+fn start(
+    path: &Path,
+    mac: impl FnOnce() -> io::Result<Mac>,
+) -> Result<(Scan, Reporter, PathBuf, Mac), StartError> {
     let other = |source| StartError::Other {
         path: path.into(),
         source,
@@ -90,7 +102,7 @@ fn start(path: &Path) -> Result<(Scan, Reporter, PathBuf, Mac), StartError> {
     if cloud::is_cloud_only(&stat) {
         return Err(cloud_only());
     }
-    let mac = Mac::read().map_err(other)?;
+    let mac = mac().map_err(other)?;
     let (scan, reporter) = Scan::channel(&root, allocated(&stat));
     Ok((scan, reporter, root, mac))
 }
@@ -107,11 +119,28 @@ pub(crate) fn walk(
     is_cloud_only: impl Fn(&Stat) -> bool + Sync,
 ) {
     let whole_mac = mac.is_root(&root);
+    let boundaries = mac.boundaries(&root);
+    // Classifying the root reads the disk, which the caller's thread may not
+    // do without downloading.
+    let prepared = thread::scope(|scope| {
+        let prepare = scope.spawn(|| {
+            cloud::forbid_downloads().ok()?;
+            let classifier = Classifier::new(reporter, mac);
+            let root = classifier.root(root);
+            Some((classifier, root))
+        });
+        prepare.join().expect("preparing a scan doesn't panic")
+    });
+    // The scan fails, because the reporter goes away without finishing it.
+    let Some((classifier, root)) = prepared else {
+        return;
+    };
     let walk = Walk {
         reporter,
         mac,
-        boundaries: mac.boundaries(&root),
+        boundaries,
         is_cloud_only,
+        classifier,
         folders: Folders::new(root),
         linked: Mutex::default(),
     };
@@ -138,6 +167,7 @@ struct Walk<'a, C> {
     mac: &'a Mac,
     boundaries: Boundaries,
     is_cloud_only: C,
+    classifier: Classifier<'a>,
     folders: Folders,
     /// Device and inode of every file seen that has several hard links.
     linked: Mutex<HashSet<(i32, u64)>>,
@@ -153,8 +183,10 @@ impl<C: Fn(&Stat) -> bool> Walk<'_, C> {
             if self.reporter.is_cancelled() {
                 return;
             }
+            // What is gone may only have been renamed.
+            let complete = matches!(result, Ok(Read::Everything));
             match result {
-                Ok(()) => self.reporter.folder_done(folder.id),
+                Ok(_) => self.reporter.folder_done(folder.id),
                 // Deleted since it was listed, or replaced by something else.
                 Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) if folder.id != EntryId::ROOT => {
                     self.reporter.folder_done(folder.id);
@@ -163,12 +195,13 @@ impl<C: Fn(&Stat) -> bool> Walk<'_, C> {
                     .reporter
                     .folder_unreadable(folder.id, self.mac.unreadable(errno, &folder.path)),
             }
+            self.classifier.finish(&folder, complete);
         }
     }
 
     /// Reports what is directly inside a folder and queues the folders among
     /// it. Stops early if the scan is cancelled.
-    fn read(&self, folder: &Folder) -> rustix::io::Result<()> {
+    fn read(&self, folder: &Arc<Folder>) -> rustix::io::Result<Read> {
         // Any link in the path took a folder's place after it was listed.
         // Refusing it keeps the scan inside the scanned folder.
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW_ANY;
@@ -177,10 +210,10 @@ impl<C: Fn(&Stat) -> bool> Walk<'_, C> {
         let boundaries = self.boundaries.inside(&folder.path);
         let mut entries = Vec::new();
         // Whatever can be read is still worth reporting after a failure.
-        let mut result = Ok(());
+        let mut result = Ok(Read::Everything);
         while let Some(item) = items.read() {
             if self.reporter.is_cancelled() {
-                return Ok(());
+                return Ok(Read::Partly);
             }
             let entry = item.and_then(|item| match item.file_name() {
                 name if name == c"." || name == c".." => Ok(None),
@@ -192,7 +225,7 @@ impl<C: Fn(&Stat) -> bool> Walk<'_, C> {
             match entry {
                 Ok(entry) => entries.extend(entry),
                 // Deleted since it was listed.
-                Err(Errno::NOENT) => {}
+                Err(Errno::NOENT) => result = result.and(Ok(Read::Partly)),
                 Err(errno) => result = Err(errno),
             }
             if entries.len() == BATCH {
@@ -203,32 +236,26 @@ impl<C: Fn(&Stat) -> bool> Walk<'_, C> {
         result
     }
 
-    fn report(&self, folder: &Folder, found: Vec<Found>) {
+    fn report(&self, folder: &Arc<Folder>, found: Vec<Found>) {
         if found.is_empty() {
             return;
         }
-        let (entries, opens): (Vec<_>, Vec<_>) = found
-            .into_iter()
-            .map(|found| (found.entry, found.open))
-            .unzip();
-        // Each folder's path, or `None` if it isn't to be opened.
-        let inside: Vec<_> = entries
-            .iter()
-            .zip(opens)
-            .enumerate()
-            .filter(|(_, (entry, _))| entry.kind == EntryKind::Folder)
-            .map(|(index, (entry, open))| (index, open.then(|| folder.path.join(&entry.name))))
-            .collect();
+        // Reporting takes the names, but classifying needs them too.
+        let entries = found.iter().map(|found| found.entry.clone()).collect();
         let ids = self.reporter.entries(folder.id, entries);
-        let mut queue = Vec::new();
-        for (index, path) in inside {
-            let id = ids[index];
-            match path {
-                Some(path) => queue.push(Folder { id, path }),
-                None => self.reporter.folder_done(id),
+        for (&id, found) in ids.iter().zip(&found) {
+            if found.entry.kind == EntryKind::Folder && !found.open {
+                self.reporter.folder_done(id);
             }
         }
-        self.folders.add(queue);
+        let listed = ids.into_iter().zip(&found).map(|(id, found)| Listed {
+            id,
+            name: &found.entry.name,
+            kind: found.entry.kind,
+            stat: found.stat,
+            open: found.open,
+        });
+        self.folders.add(self.classifier.entries(folder, listed));
     }
 
     /// Looks at one entry. `None` if it belongs elsewhere in the tree.
@@ -255,12 +282,7 @@ impl<C: Fn(&Stat) -> bool> Walk<'_, C> {
 
     fn look(&self, folder: &Dir, name: &CStr) -> rustix::io::Result<Found> {
         let stat = rustix::fs::statat(folder.fd()?, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        let kind = match FileType::from_raw_mode(stat.st_mode) {
-            FileType::Directory => EntryKind::Folder,
-            FileType::RegularFile => EntryKind::File,
-            FileType::Symlink => EntryKind::SymbolicLink,
-            _ => EntryKind::Other,
-        };
+        let kind = kind_of(FileType::from_raw_mode(stat.st_mode));
         if kind == EntryKind::Folder && !self.boundaries.covers(stat.st_dev) {
             return Ok(Found::unopened(
                 name,
@@ -280,14 +302,24 @@ impl<C: Fn(&Stat) -> bool> Walk<'_, C> {
                 cloud_only,
             },
             open: kind == EntryKind::Folder && !cloud_only,
+            stat: Some(stat),
         })
     }
+}
+
+/// How much of a folder was read.
+enum Read {
+    Everything,
+    /// Something was deleted or renamed meanwhile, or the scan was cancelled.
+    Partly,
 }
 
 struct Found {
     entry: NewEntry,
     /// Whether to read what is inside.
     open: bool,
+    /// `None` for something left alone.
+    stat: Option<Stat>,
 }
 
 impl Found {
@@ -301,17 +333,22 @@ impl Found {
                 cloud_only: false,
             },
             open: false,
+            stat: None,
         }
     }
 }
 
-fn os_str(name: &CStr) -> &OsStr {
+pub(crate) fn os_str(name: &CStr) -> &OsStr {
     OsStr::from_bytes(name.to_bytes())
 }
 
-struct Folder {
-    id: EntryId,
-    path: PathBuf,
+pub(crate) fn kind_of(file_type: FileType) -> EntryKind {
+    match file_type {
+        FileType::Directory => EntryKind::Folder,
+        FileType::RegularFile => EntryKind::File,
+        FileType::Symlink => EntryKind::SymbolicLink,
+        _ => EntryKind::Other,
+    }
 }
 
 /// The folders still to be read, shared between workers.
@@ -322,19 +359,16 @@ struct Folders {
 
 struct FoldersState {
     /// Reading from the end, which goes deep before wide and so keeps this short.
-    waiting: Vec<Folder>,
+    waiting: Vec<Arc<Folder>>,
     /// How many are being read, and might still add more.
     reading: usize,
 }
 
 impl Folders {
-    fn new(root: PathBuf) -> Self {
+    fn new(root: Arc<Folder>) -> Self {
         Self {
             state: Mutex::new(FoldersState {
-                waiting: vec![Folder {
-                    id: EntryId::ROOT,
-                    path: root,
-                }],
+                waiting: vec![root],
                 reading: 0,
             }),
             changed: Condvar::new(),
@@ -363,7 +397,7 @@ impl Folders {
         }
     }
 
-    fn add(&self, found: Vec<Folder>) {
+    fn add(&self, found: Vec<Arc<Folder>>) {
         if !found.is_empty() {
             self.lock().waiting.extend(found);
             self.changed.notify_all();
@@ -378,14 +412,14 @@ impl Folders {
 /// A folder being read. Dropping it, even in a panic, says that it adds no
 /// more, so that the other workers never wait for it in vain.
 struct Reading<'a> {
-    folder: Folder,
+    folder: Arc<Folder>,
     folders: &'a Folders,
 }
 
 impl std::ops::Deref for Reading<'_> {
-    type Target = Folder;
+    type Target = Arc<Folder>;
 
-    fn deref(&self) -> &Folder {
+    fn deref(&self) -> &Arc<Folder> {
         &self.folder
     }
 }
@@ -409,11 +443,12 @@ fn allocated(stat: &Stat) -> u64 {
 #[cfg(test)]
 mod tests {
     use std::fs::Permissions;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::detector::Level;
     use crate::mac::tests::bare;
     use crate::scan::ScanState;
 
@@ -469,6 +504,81 @@ mod tests {
             assert!(entry.finished);
             assert_eq!(entry.unreadable, None);
         }
+    }
+
+    /// Scans a project of which part is marked, and returns the level of its
+    /// `node_modules`.
+    fn level_with_marked(part: &str) -> Level {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        fs::create_dir_all(root.join("node_modules/pad")).unwrap();
+        fs::write(root.join("package.json"), "").unwrap();
+        if !part.is_empty() {
+            mark(&root.join(part));
+        }
+        let (mut scan, reporter) = Scan::channel(&root, 0);
+        walk(root.clone(), &reporter, &bare(&root), |stat| {
+            stat.st_flags & STAND_IN != 0
+        });
+        scan.wait();
+        scan.reclaimable().next().unwrap().level
+    }
+
+    #[test]
+    fn an_item_that_is_partly_in_the_cloud_is_careful() {
+        assert_eq!(level_with_marked(""), Level::Safe);
+        assert_eq!(level_with_marked("node_modules/pad"), Level::Careful);
+        assert_eq!(level_with_marked("node_modules"), Level::Careful);
+    }
+
+    #[test]
+    fn an_item_with_a_folder_renamed_meanwhile_is_careful() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let listed = root.join("node_modules/pad");
+        fs::create_dir_all(listed.join("lib")).unwrap();
+        fs::write(root.join("package.json"), "").unwrap();
+        let inode = fs::metadata(&listed).unwrap().ino();
+        let (mut scan, reporter) = Scan::channel(&root, 0);
+
+        walk(root.clone(), &reporter, &bare(&root), |stat| {
+            // The scan has just seen it, and won't look for a new name.
+            if stat.st_ino == inode && listed.exists() {
+                fs::rename(&listed, root.join("node_modules/new")).unwrap();
+            }
+            false
+        });
+        scan.wait();
+
+        assert_eq!(scan.state(), ScanState::Finished);
+        assert_eq!(scan.reclaimable().next().unwrap().level, Level::Careful);
+    }
+
+    #[test]
+    fn an_item_is_careful_until_everything_inside_is_scanned() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        fs::create_dir_all(root.join("node_modules/pad/lib")).unwrap();
+        fs::write(root.join("package.json"), "").unwrap();
+        fs::write(root.join("node_modules/pad/lib/last"), "x").unwrap();
+        let last = root.join("node_modules/pad/lib/last");
+        let last = fs::metadata(last).unwrap().ino();
+        let (scan, reporter) = Scan::channel(&root, 0);
+        let scan = Mutex::new(scan);
+
+        walk(root.clone(), &reporter, &bare(&root), |stat| {
+            if stat.st_ino == last {
+                let mut scan = scan.lock().unwrap();
+                while scan.update() {}
+                assert_eq!(scan.reclaimable().next().unwrap().level, Level::Careful);
+                scan.cancel();
+            }
+            false
+        });
+
+        let scan = scan.into_inner().unwrap();
+        assert_eq!(scan.state(), ScanState::Cancelled);
+        assert_eq!(scan.reclaimable().next().unwrap().level, Level::Careful);
     }
 
     #[test]
