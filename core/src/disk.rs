@@ -13,7 +13,7 @@ use crate::cloud;
 use crate::mac::{Boundaries, Boundary, Mac};
 use crate::reporter::{NewEntry, Reporter};
 use crate::scan::Scan;
-use crate::tree::{EntryId, EntryKind};
+use crate::tree::{DiskKind, EntryId, EntryKind};
 
 /// How many folders are read at once, and so how many are held open.
 const WORKERS: usize = 8;
@@ -122,8 +122,12 @@ pub(crate) fn walk(
     // Folders are left over if no worker was able to forbid downloads. The
     // scan then fails, because the reporter goes away without finishing it.
     if !reporter.is_cancelled() && walk.folders.lock().waiting.is_empty() {
-        let usage = whole_mac.then(|| mac.usage(&walk.boundaries).ok());
-        reporter.finish(usage.flatten());
+        match whole_mac.then(|| mac.usage(&walk.boundaries)) {
+            None => reporter.finish(None),
+            Some(Ok(usage)) => reporter.finish(Some(usage)),
+            // Without its summary, a scan of the whole Mac has failed too.
+            Some(Err(_)) => {}
+        }
     }
 }
 
@@ -181,7 +185,7 @@ impl<C: Fn(&Stat) -> bool> Walk<'_, C> {
                 name if name == c"." || name == c".." => Ok(None),
                 name => {
                     let boundary = boundaries.and_then(|inside| inside.get(os_str(name)));
-                    self.found(&items, name, boundary.unwrap_or(&Boundary::Enter))
+                    self.visit(&items, name, boundary.unwrap_or(&Boundary::Enter))
                 }
             });
             match entry {
@@ -230,7 +234,7 @@ impl<C: Fn(&Stat) -> bool> Walk<'_, C> {
     ///
     /// Beyond a boundary, even reading metadata could wait for a server or
     /// make macOS attach something, so the name has to do.
-    fn found(
+    fn visit(
         &self,
         folder: &Dir,
         name: &CStr,
@@ -243,15 +247,7 @@ impl<C: Fn(&Stat) -> bool> Walk<'_, C> {
             Boundary::Skip(kind) => EntryKind::SkippedDisk(*kind),
             Boundary::SkipDevice(device) => EntryKind::SkippedDisk(self.mac.disk_kind(device)),
         };
-        Ok(Some(Found {
-            entry: NewEntry {
-                name: os_str(name).into(),
-                kind,
-                size: 0,
-                cloud_only: false,
-            },
-            open: false,
-        }))
+        Ok(Some(Found::unopened(name, kind)))
     }
 
     fn look(&self, folder: &Dir, name: &CStr) -> rustix::io::Result<Found> {
@@ -262,6 +258,12 @@ impl<C: Fn(&Stat) -> bool> Walk<'_, C> {
             FileType::Symlink => EntryKind::SymbolicLink,
             _ => EntryKind::Other,
         };
+        if kind == EntryKind::Folder && !self.boundaries.covers(stat.st_dev) {
+            return Ok(Found::unopened(
+                name,
+                EntryKind::SkippedDisk(DiskKind::Other),
+            ));
+        }
         let already_counted = kind != EntryKind::Folder && stat.st_nlink > 1 && {
             let mut linked = self.linked.lock().expect("no panics while adding");
             !linked.insert((stat.st_dev, stat.st_ino))
@@ -283,6 +285,21 @@ struct Found {
     entry: NewEntry,
     /// Whether to read what is inside.
     open: bool,
+}
+
+impl Found {
+    /// Something left alone, known only by name.
+    fn unopened(name: &CStr, kind: EntryKind) -> Self {
+        Self {
+            entry: NewEntry {
+                name: os_str(name).into(),
+                kind,
+                size: 0,
+                cloud_only: false,
+            },
+            open: false,
+        }
+    }
 }
 
 fn os_str(name: &CStr) -> &OsStr {
