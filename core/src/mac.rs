@@ -463,31 +463,13 @@ fn text(field: &[c_char]) -> &[u8] {
 /// A pretend Mac in a temporary folder, scanned as `core` scans the real one.
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::{Arc, Mutex};
-
     use super::*;
     use crate::disk::walk;
+    use crate::programs::tests::PretendPrograms;
     use crate::scan::{Scan, ScanState};
     use crate::tree::{Entry, EntryKind};
 
     const MB: usize = 1 << 20;
-
-    /// Answers with what real programs print, and notes what was asked.
-    #[derive(Debug, Default)]
-    struct FakePrograms {
-        answers: Vec<(&'static str, String)>,
-        asked: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl Programs for FakePrograms {
-        fn run(&self, program: &str, arguments: &[&str]) -> io::Result<Vec<u8>> {
-            let command = format!("{program} {}", arguments.join(" "));
-            let answer = self.answers.iter().find(|(asked, _)| *asked == command);
-            self.asked.lock().unwrap().push(command);
-            let (_, answer) = answer.ok_or(io::ErrorKind::NotFound)?;
-            Ok(answer.clone().into())
-        }
-    }
 
     /// A Mac with nothing but the folder at `root`.
     pub(crate) fn bare(root: &Path) -> Mac {
@@ -497,7 +479,7 @@ pub(crate) mod tests {
             mounts: Vec::new(),
             firmlinks: Vec::new(),
             full_disk_access: false,
-            programs: Box::new(FakePrograms::default()),
+            programs: Box::new(PretendPrograms::default()),
         }
     }
 
@@ -538,7 +520,7 @@ pub(crate) mod tests {
         _temp: tempfile::TempDir,
         pub(crate) root: PathBuf,
         pub(crate) mac: Mac,
-        asked: Arc<Mutex<Vec<String>>>,
+        pub(crate) programs: PretendPrograms,
     }
 
     impl Pretend {
@@ -547,11 +529,10 @@ pub(crate) mod tests {
         pub(crate) fn new(answers: Vec<(&'static str, String)>) -> Self {
             let temp = tempfile::tempdir().unwrap();
             let root = fs::canonicalize(temp.path()).unwrap();
-            let programs = FakePrograms {
-                answers,
-                ..Default::default()
-            };
-            let asked = Arc::clone(&programs.asked);
+            let programs = PretendPrograms::default();
+            for (command, printed) in answers {
+                programs.answer(command, 0, &printed);
+            }
             let data = root.join("System/Volumes/Data");
             let mut pretend = Self {
                 mac: Mac {
@@ -561,12 +542,12 @@ pub(crate) mod tests {
                             data: data.join(path),
                         })
                         .into(),
-                    programs: Box::new(programs),
+                    programs: Box::new(programs.clone()),
                     ..bare(&root)
                 },
                 _temp: temp,
                 root,
-                asked,
+                programs,
             };
             pretend.attach("", "/dev/disk3s1s1", "apfs", true);
             pretend.attach("System/Volumes/Data", "/dev/disk3s5", "apfs", true);
@@ -595,8 +576,13 @@ pub(crate) mod tests {
             });
         }
 
+        /// Sets the home folder, and with it the Trash inside. Whatever else
+        /// belongs to a user should also be found through [`Mac::home`], so
+        /// that no test can reach the real one.
         pub(crate) fn set_home(&mut self, path: &str) {
-            self.mac.home = Some(self.root.join(path));
+            let home = self.root.join(path);
+            self.programs.set_trash(&self.root, home.join(".Trash"));
+            self.mac.home = Some(home);
         }
 
         /// Creates an empty file, with the folders around it.
@@ -776,9 +762,8 @@ pub(crate) mod tests {
         // Nothing asks about a network share.
         assert!(
             !pretend
-                .asked
-                .lock()
-                .unwrap()
+                .programs
+                .recorded()
                 .iter()
                 .any(|c| c.contains("nas"))
         );

@@ -28,6 +28,7 @@ fn file(name: &str, size: u64) -> NewEntry {
         kind: EntryKind::File,
         size,
         cloud_only: false,
+        identity: None,
     }
 }
 

@@ -1,6 +1,8 @@
 //! Made-up scans for building and testing an interface without a real disk.
 //! They behave like real ones: nothing shows until the caller takes in results.
 
+mod deletion;
+
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -8,6 +10,8 @@ use crate::{
     Category, Cause, Detection, DiskKind, EntryId, EntryKind, Evidence, MacUsage, NewEntry,
     Protection, Reporter, Scan, Unreadable,
 };
+
+pub use deletion::deleter;
 
 const KB: u64 = 1_000;
 const MB: u64 = 1_000 * KB;
@@ -217,6 +221,7 @@ fn projects(engine: End) -> Vec<Item> {
                 kind: EntryKind::File,
                 size: 0,
                 cloud_only: true,
+                identity: None,
             },
             ..file("demo.mov", 0)
         },
@@ -327,6 +332,7 @@ fn entry(name: &str, kind: EntryKind, size: u64) -> Item {
             kind,
             size,
             cloud_only: false,
+            identity: None,
         },
         inside: vec![],
         end: End::Done,

@@ -28,6 +28,7 @@ fn entry(name: &str, kind: EntryKind, size: u64) -> NewEntry {
         kind,
         size,
         cloud_only: false,
+        identity: None,
     }
 }
 

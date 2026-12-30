@@ -12,6 +12,7 @@ use rustix::io::Errno;
 use crate::check::{Environment, Locations};
 use crate::classify::{Classifier, Folder, Listed};
 use crate::cloud;
+use crate::item::Identity;
 use crate::mac::{Boundaries, Boundary, Mac};
 use crate::places::Places;
 use crate::protected::Protected;
@@ -106,7 +107,8 @@ fn start(
         return Err(cloud_only());
     }
     let mac = mac().map_err(other)?;
-    let (scan, reporter) = Scan::channel(&root, allocated(&stat));
+    let (mut scan, reporter) = Scan::channel(&root, allocated(&stat));
+    scan.identify_root(Identity::of(&stat));
     Ok((scan, reporter, root, mac))
 }
 
@@ -412,6 +414,7 @@ impl<C: Fn(&Stat) -> bool> Walk<'_, C> {
                 kind,
                 size: if already_counted { 0 } else { allocated(&stat) },
                 cloud_only,
+                identity: Some(Identity::of(&stat)),
             },
             open: kind == EntryKind::Folder && !cloud_only,
             stat: Some(stat),
@@ -443,6 +446,7 @@ impl Found {
                 kind,
                 size: 0,
                 cloud_only: false,
+                identity: None,
             },
             open: false,
             stat: None,

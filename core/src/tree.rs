@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use crate::item::Identity;
 use crate::reporter::NewEntry;
 
 /// Identifies one entry for as long as its scan exists. Ids are never reused,
@@ -81,13 +82,17 @@ pub struct Entry<'a> {
 pub struct Tree {
     nodes: Vec<Node>,
     names: Vec<u8>,
+    /// The device numbers met, of which there are few.
+    devices: Vec<i32>,
 }
 
 #[derive(Debug)]
 struct Node {
     size: u64,
     name_start: usize,
-    name_len: u32,
+    /// The rest of the entry's identity. Means nothing without a device.
+    inode: u64,
+    modified: i64,
     parent: EntryId,
     // The root is nobody's child, so its id marks the end of these lists.
     first_child: EntryId,
@@ -95,6 +100,10 @@ struct Node {
     /// Folders inside still being scanned, plus one until this folder's own
     /// contents have all been reported.
     unfinished: u32,
+    name_len: u16,
+    /// Where in the list of devices its own is, counted from one. Zero if the
+    /// entry has no identity.
+    device: u16,
     kind: EntryKind,
     cloud_only: bool,
     unreadable: Option<Unreadable>,
@@ -106,6 +115,7 @@ impl Tree {
         let mut tree = Self {
             nodes: Vec::new(),
             names: Vec::new(),
+            devices: Vec::new(),
         };
         tree.push(
             EntryId::ROOT,
@@ -114,6 +124,7 @@ impl Tree {
                 kind: EntryKind::Folder,
                 size,
                 cloud_only: false,
+                identity: None,
             },
         );
         tree
@@ -228,10 +239,14 @@ impl Tree {
         let name = entry.name.as_bytes();
         let name_start = self.names.len();
         self.names.extend_from_slice(name);
+        let (device, inode, modified) = self.pack(entry.identity);
         self.nodes.push(Node {
             size: entry.size,
             name_start,
-            name_len: u32::try_from(name.len()).expect("names are short"),
+            inode,
+            modified,
+            device,
+            name_len: u16::try_from(name.len()).expect("names are short"),
             parent,
             first_child: EntryId::ROOT,
             next_sibling: EntryId::ROOT,
@@ -242,6 +257,37 @@ impl Tree {
             unreadable_inside: false,
         });
         id
+    }
+
+    /// Says which folder the root is.
+    pub(crate) fn identify_root(&mut self, identity: Identity) {
+        let (device, inode, modified) = self.pack(Some(identity));
+        let root = &mut self.nodes[EntryId::ROOT.index()];
+        (root.device, root.inode, root.modified) = (device, inode, modified);
+    }
+
+    pub(crate) fn identity(&self, id: EntryId) -> Option<Identity> {
+        let node = &self.nodes[id.index()];
+        let device = usize::from(node.device).checked_sub(1)?;
+        Some(Identity {
+            device: self.devices[device],
+            inode: node.inode,
+            modified: node.modified,
+        })
+    }
+
+    /// An identity as a node keeps it.
+    fn pack(&mut self, identity: Option<Identity>) -> (u16, u64, i64) {
+        let Some(identity) = identity else {
+            return (0, 0, 0);
+        };
+        let known = self.devices.iter().position(|d| *d == identity.device);
+        let index = known.unwrap_or_else(|| {
+            self.devices.push(identity.device);
+            self.devices.len() - 1
+        });
+        let device = u16::try_from(index + 1).expect("few devices");
+        (device, identity.inode, identity.modified)
     }
 
     fn name(&self, id: EntryId) -> &OsStr {
