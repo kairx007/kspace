@@ -827,6 +827,13 @@ pub(crate) mod tests {
             .map(Path::new)
         );
         assert_eq!(scan.skipped_disks().len(), 5);
+
+        // Another disk may hide a volume that is a cause.
+        pretend.attach("System/Volumes/VM", "//sam@nas/vm", "smbfs", false);
+        let summary = pretend.scan("").summary().unwrap();
+        let vm = pretend.root.join("System/Volumes/VM");
+        let share = summary.skipped_disks.iter().find(|disk| disk.path == vm);
+        assert_eq!(share.unwrap().kind, DiskKind::Network);
         // The temporary folder's disk, for want of a pretend one.
         let df = std::process::Command::new("/bin/df")
             .arg("-k")

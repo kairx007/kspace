@@ -176,10 +176,13 @@ impl Scan {
         let usage = self.usage.as_ref()?;
         let mut causes = self.unreadable_folders();
         causes.extend(usage.causes.iter().cloned());
+        // The kind matters too, because another disk attached at the same path
+        // would hide the volume.
         let is_cause = |disk: &SkippedDisk| {
-            causes.iter().any(|cause| {
-                matches!(cause, Cause::SystemVolume { path: Some(path), .. } if *path == disk.path)
-            })
+            disk.kind == DiskKind::SystemVolume
+                && causes.iter().any(|cause| {
+                    matches!(cause, Cause::SystemVolume { path: Some(path), .. } if *path == disk.path)
+                })
         };
         let mut skipped_disks = self.skipped_disks();
         skipped_disks.retain(|disk| !is_cause(disk));

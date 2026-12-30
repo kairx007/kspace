@@ -13,7 +13,7 @@ const BAR_WIDTH: u16 = 10;
 
 /// A name or path without anything that could move the cursor, change colours
 /// or reverse the text around it.
-pub(crate) fn printable(name: &OsStr) -> String {
+pub fn printable(name: &OsStr) -> String {
     let unprintable = |c: char| {
         c.is_control()
             // Line separators, and marks that change the reading direction.
