@@ -19,6 +19,7 @@ use ratatui::{DefaultTerminal, Frame};
 
 use crate::browser::Browser;
 use crate::summary::Summary;
+pub use crate::text::printable;
 
 /// How long to wait for a key before looking for new results.
 const TICK: Duration = Duration::from_millis(50);
@@ -30,7 +31,7 @@ pub struct App {
     summary: Option<Summary>,
     /// Whether any key was pressed. Until then nobody is browsing, so the
     /// summary can open by itself.
-    in_use: bool,
+    key_pressed: bool,
     should_quit: bool,
 }
 
@@ -40,7 +41,7 @@ impl App {
             browser: Browser::new(scan.tree()),
             scan,
             summary: None,
-            in_use: false,
+            key_pressed: false,
             should_quit: false,
         }
     }
@@ -51,7 +52,7 @@ impl App {
         self.browser.refresh(&self.scan, changed);
         if let Some(summary) = &mut self.summary {
             summary.refresh(&self.scan, changed);
-        } else if changed && !self.in_use && self.scan.summary().is_some() {
+        } else if changed && !self.key_pressed && self.scan.summary().is_some() {
             // Nothing changes after a scan has finished, so this happens once.
             self.summary = Some(Summary::new(&self.scan));
         }
@@ -60,7 +61,7 @@ impl App {
 
     pub fn press(&mut self, key: KeyEvent) {
         use KeyCode::{Char, Down, Enter, Esc, Left, Right, Up};
-        self.in_use = true;
+        self.key_pressed = true;
         if key.code == Char('q') {
             self.should_quit = true;
         } else if let Some(summary) = &mut self.summary {

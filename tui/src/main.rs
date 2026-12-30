@@ -1,10 +1,10 @@
 use std::ffi::OsString;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::{env, fmt};
 
-use kspace_tui::{App, run};
+use kspace_tui::{App, printable, run};
 
 const HELP: &str = "\
 Shows where the disk space in a folder went.
@@ -35,8 +35,11 @@ fn main() -> ExitCode {
     let folder = match request {
         Request::Scan(folder) => folder,
         Request::Print(text) => {
-            println!("{text}");
-            return ExitCode::SUCCESS;
+            // Unlike println, this doesn't crash if nobody reads it.
+            return match writeln!(io::stdout(), "{text}") {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            };
         }
     };
     // Anything wrong is said before the terminal is taken over.
@@ -70,8 +73,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Request, String> {
                         env!("CARGO_PKG_VERSION")
                     )));
                 }
-                // Quoted like this, no name can disturb the terminal.
-                _ => return Err(format!("unknown option {argument:?}")),
+                _ => return Err(format!("unknown option \"{}\"", argument.display())),
             }
         } else if folder.replace(argument).is_some() {
             return Err("only one folder can be scanned at a time".into());
@@ -80,7 +82,10 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Request, String> {
     Ok(Request::Scan(folder.unwrap_or_else(|| ".".into()).into()))
 }
 
+/// Prints why kspace ends, and returns its exit code.
 fn fail(code: u8, message: impl fmt::Display) -> ExitCode {
-    eprintln!("kspace: {message}");
+    let message = printable(message.to_string().as_ref());
+    // There is nowhere left to report a failure to.
+    let _ = writeln!(io::stderr(), "kspace: {message}");
     code.into()
 }

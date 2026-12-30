@@ -1,5 +1,5 @@
 //! The `tui` seam: press keys and check the text on an in-memory screen, with
-//! sample data behind the `core` interface. The tests at the end go through both
+//! sample data behind the `core` interface. The last test goes through both
 //! crates, with a real temporary folder instead.
 
 use std::ffi::{OsStr, OsString};
@@ -983,24 +983,30 @@ fn only_a_finished_scan_of_the_whole_mac_opens_the_summary() {
 }
 
 #[test]
-fn keys_work_while_more_results_are_waiting_than_can_be_taken_in() {
+fn keys_work_while_results_keep_arriving() {
     let (scan, reporter) = half_scanned();
     let mut screen = Screen::new(scan);
-    for _ in 0..1_000 {
-        let batch = vec![new_entry("file", EntryKind::File, 1); 1_000];
-        reporter.entries(EntryId::ROOT, batch);
+    // More than one update can take in, and it never runs out.
+    let batch = || vec![new_entry("file", EntryKind::File, 1); 1_000];
+    for _ in 0..300 {
+        reporter.entries(EntryId::ROOT, batch());
     }
+    let feeder = thread::spawn(move || {
+        while !reporter.is_cancelled() {
+            reporter.entries(EntryId::ROOT, batch());
+        }
+    });
 
-    assert!(screen.text().contains("Scanning…"));
     screen.assert_selected("folder/");
     screen.press('l');
     let text = screen.text();
     assert!(text.contains("/files/folder "), "{text}");
     screen.press('q');
-
     assert!(screen.app.should_quit());
-    let text = screen.text();
-    assert!(!text.contains("1,000,001 items"), "all taken in\n{text}");
+
+    // Quitting drops the app, which stops the scan.
+    drop(screen);
+    feeder.join().unwrap();
 }
 
 #[test]

@@ -52,11 +52,14 @@ fn a_path_that_cannot_be_scanned_is_an_error() {
 fn a_path_with_unprintable_characters_is_shown_safely() {
     let temp = tempfile::tempdir().unwrap();
     for (name, shown) in [
-        (&b"bad-\xff"[..], "bad-\\xFF\""),
-        (b"red\x1b[31m\ntwo", "red\\u{1b}[31m\\ntwo\" doesn't exist"),
+        (&b"bad-\xff"[..], "bad-�\" "),
+        (b"red\x1b[31m\ntwo", "red�[31m�two\" doesn't exist"),
+        // macOS often splits an accent from its letter, which is harmless.
+        ("Cafe\u{301} 'x'".as_bytes(), "Cafe\u{301} 'x'\" doesn't"),
     ] {
         assert_fails([temp.path().join(OsStr::from_bytes(name))], 1, shown);
     }
+    assert_fails(["-\x1b[31m"], 2, "unknown option \"-�[31m\"");
 }
 
 #[test]
@@ -78,8 +81,22 @@ fn help_and_version_are_printed() {
     for option in ["--version", "-V"] {
         let (code, output, errors) = kspace([option]);
         assert_eq!((code, errors.as_str()), (0, ""));
-        assert_eq!(output, "kspace 0.1.0\n");
+        assert_eq!(output, concat!("kspace ", env!("CARGO_PKG_VERSION"), "\n"));
     }
+}
+
+#[test]
+fn help_that_nobody_reads_is_no_crash() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let ended = Command::new(env!("CARGO_BIN_EXE_kspace"))
+        .arg("--help")
+        .stdout(writer)
+        .output()
+        .unwrap();
+
+    assert_eq!(ended.status.code(), Some(1));
+    assert_eq!(String::from_utf8(ended.stderr).unwrap(), "");
 }
 
 #[test]
