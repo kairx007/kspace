@@ -20,7 +20,8 @@ pub struct Scan {
     tree: Tree,
     state: ScanState,
     usage: Option<MacUsage>,
-    skipped_disks: Vec<EntryId>,
+    skipped_disks: Vec<(EntryId, DiskKind)>,
+    /// How many folders were unreadable for each reason.
     unreadable: Vec<(Unreadable, u64)>,
     receiver: Option<Receiver<Report>>,
     cancelled: Arc<AtomicBool>,
@@ -178,31 +179,26 @@ impl Scan {
             used: usage.used,
             found: self.tree.root().size,
             causes: unreadable.chain(usage.causes.iter().cloned()).collect(),
-            skipped_disks: self.skipped_disks().collect(),
-        })
-    }
-
-    fn skipped_disks(&self) -> impl Iterator<Item = SkippedDisk> {
-        self.skipped_disks
-            .iter()
-            .filter_map(|&id| match self.tree.entry(id).kind {
-                EntryKind::SkippedDisk(kind) => Some(SkippedDisk {
+            skipped_disks: self
+                .skipped_disks
+                .iter()
+                .map(|&(id, kind)| SkippedDisk {
                     path: self.tree.path(id),
                     kind,
-                }),
-                _ => None,
-            })
+                })
+                .collect(),
+        })
     }
 
     fn apply(&mut self, report: Report) {
         match report {
             Report::Entries(folder, entries) => {
-                let first = self.tree.len() as u32;
-                self.tree.add(folder, &entries);
-                let skipped = (first..).zip(&entries).filter_map(|(id, entry)| {
-                    matches!(entry.kind, EntryKind::SkippedDisk(_)).then_some(EntryId(id))
-                });
-                self.skipped_disks.extend(skipped);
+                let ids = self.tree.add(folder, &entries);
+                for (id, entry) in ids.zip(&entries) {
+                    if let EntryKind::SkippedDisk(kind) = entry.kind {
+                        self.skipped_disks.push((id, kind));
+                    }
+                }
             }
             Report::Unreadable(folder, reason) => {
                 self.tree.mark_unreadable(folder, reason);
