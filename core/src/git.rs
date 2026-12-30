@@ -5,7 +5,7 @@
 //! settings name, as running git could. Whatever isn't understood counts as
 //! tracked, so the worst a surprise can do is make an item careful.
 
-mod index;
+pub(crate) mod index;
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
@@ -20,10 +20,10 @@ use crate::memo::Memo;
 use index::Index;
 
 /// The largest index that is read. Repos with a million files stay below it.
-const INDEX_LIMIT: u64 = 256 << 20;
+pub(crate) const INDEX_LIMIT: u64 = 256 << 20;
 
 /// The longest `.git` file, which only holds a path.
-const LINK_LIMIT: u64 = 64 << 10;
+pub(crate) const LINK_LIMIT: u64 = 64 << 10;
 
 /// The repos met during a scan. Each index is read once, when first needed.
 pub(crate) struct Repos<'a> {
@@ -108,14 +108,16 @@ impl<'a> Repos<'a> {
 
     /// Reads a `.git` file, such as `gitdir: ../.git/modules/library`.
     fn linked(&self, folder: &Path, file: &Path) -> io::Result<Option<PathBuf>> {
-        let bytes = read_file(file, LINK_LIMIT)?;
-        let Some(path) = bytes.strip_prefix(b"gitdir: ") else {
-            return Ok(None);
-        };
-        let path = path.strip_suffix(b"\n").unwrap_or(path);
-        let path = folder.join(std::ffi::OsStr::from_bytes(path));
-        Ok(self.mac.is_local(&path).then_some(path))
+        let path = linked_path(folder, &read_file(file, LINK_LIMIT)?);
+        Ok(path.filter(|path| self.mac.is_local(path)))
     }
+}
+
+/// Where a `.git` file in `folder` says that the rest of the repo is.
+pub(crate) fn linked_path(folder: &Path, content: &[u8]) -> Option<PathBuf> {
+    let path = content.strip_prefix(b"gitdir: ")?;
+    let path = path.strip_suffix(b"\n").unwrap_or(path);
+    Some(folder.join(std::ffi::OsStr::from_bytes(path)))
 }
 
 /// Whether a repo is as `git init` leaves it, without a single branch or tag.
@@ -135,7 +137,7 @@ fn has_no_commits(git: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-fn is_missing(error: &io::Error) -> bool {
+pub(crate) fn is_missing(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
@@ -145,7 +147,7 @@ fn is_missing(error: &io::Error) -> bool {
 /// Reads an ordinary file of limited size. Fails for anything else, such as a
 /// pipe, which could keep a reader waiting forever, or a path through a
 /// symbolic link, which could lead to a server.
-fn read_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn read_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let flags = OFlags::NOFOLLOW_ANY | OFlags::NONBLOCK;
     let file: File = OpenOptions::new()
         .read(true)

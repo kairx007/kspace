@@ -282,11 +282,7 @@ impl<'a> Classifier<'a> {
 
     pub(crate) fn detect(&self, path: &Path, kind: EntryKind) -> Option<Detection> {
         let candidate = Candidate::new(path, kind).with_places(&self.places);
-        self.detectors
-            .iter()
-            .find_map(|detector| detector.detect(&candidate))
-            // Unlike other software, Homebrew's isn't even listed as careful.
-            .filter(|_| !detectors::is_installed(path))
+        detectors::detect(&self.detectors, &candidate)
     }
 
     /// Call this once for each folder, after its entries have been classified.

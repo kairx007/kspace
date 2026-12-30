@@ -16,7 +16,7 @@ mod xcode;
 
 use std::path::Path;
 
-use crate::detector::Detector;
+use crate::detector::{Candidate, Detection, Detector};
 
 /// Every detector. The first to recognise something decides what it is.
 pub(crate) fn all() -> Vec<Box<dyn Detector>> {
@@ -48,6 +48,15 @@ pub(crate) fn all() -> Vec<Box<dyn Detector>> {
 
 /// Whether what is at `path` is installed software, which is never listed
 /// whatever a detector says.
-pub(crate) fn is_installed(path: &Path) -> bool {
+fn is_installed(path: &Path) -> bool {
     homebrew::is_installed(path)
+}
+
+/// What the first of these detectors to recognise a candidate says about it.
+pub(crate) fn detect(detectors: &[Box<dyn Detector>], candidate: &Candidate) -> Option<Detection> {
+    detectors
+        .iter()
+        .find_map(|detector| detector.detect(candidate))
+        // Unlike other software, Homebrew's isn't even listed as careful.
+        .filter(|_| !is_installed(candidate.path()))
 }

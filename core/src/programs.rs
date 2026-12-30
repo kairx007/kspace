@@ -9,9 +9,12 @@ use std::sync::mpsc::channel;
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// The most that a program may print, in bytes. More would fill the memory.
+const PRINT_LIMIT: u64 = 256 << 20;
+
 pub(crate) trait Programs: Debug + Send + Sync {
     /// Runs a program to its end, whether it succeeds or not. Only programs
-    /// that can't be started or take too long are errors. The program can read
+    /// that can't be started, take too long or print too much are errors. The program can read
     /// no input, and what it prints as errors is dropped.
     fn finish(&self, command: Command) -> io::Result<Ended>;
 
@@ -57,11 +60,16 @@ impl Programs for RealPrograms {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let mut stdout = child.stdout.take().expect("asked for above");
+        let stdout = child.stdout.take().expect("asked for above");
         let (sender, receiver) = channel();
         thread::spawn(move || {
             let mut printed = Vec::new();
-            let result = stdout.read_to_end(&mut printed).map(|_| printed);
+            // Beyond this the program can't print, which normally ends it.
+            let mut stdout = stdout.take(PRINT_LIMIT + 1);
+            let result = match stdout.read_to_end(&mut printed) {
+                Ok(size) if size as u64 > PRINT_LIMIT => Err(io::ErrorKind::FileTooLarge.into()),
+                result => result.map(|_| printed),
+            };
             // Fails if the time is already up.
             let _ = sender.send(result);
         });
@@ -264,6 +272,17 @@ pub(crate) mod tests {
 
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_program_that_prints_without_end_is_stopped() {
+        let programs = RealPrograms {
+            limit: Duration::from_secs(30),
+        };
+
+        let error = programs.run("/usr/bin/yes", &[]).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
     }
 
     #[test]
