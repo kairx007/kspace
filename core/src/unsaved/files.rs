@@ -22,6 +22,9 @@ use crate::tree::EntryKind;
 /// The most ignored files to name for one repo.
 const NAMES_LIMIT: usize = 100;
 
+/// The longest path that macOS opens, in bytes.
+const PATH_LIMIT: usize = 1024;
+
 /// What is lost of the files in a working folder.
 #[derive(Default)]
 pub(super) struct Files {
@@ -292,7 +295,15 @@ impl Search<'_, '_> {
     fn tracked(&mut self, git_folder: &Path) -> Result<()> {
         let whole = self.inside.as_os_str().is_empty();
         let (tracked, written) = read_index(self.store, git_folder)?;
+        if tracked.is_empty() && self.store.is_bare() {
+            // This only leads to a repo without a working folder, so nothing is
+            // missing, but nor are any files here saved in it.
+            return Ok(());
+        }
         let mut tracked = self.open_folders(tracked)?;
+        if tracked.iter().any(|file| file.path.len() > PATH_LIMIT) {
+            return Err(Unclear);
+        }
         let mut spellings = HashSet::from([self.inside.as_os_str().as_bytes().to_vec()]);
         if !whole {
             let mut known = HashMap::new();

@@ -464,12 +464,13 @@ fn a_repo_with_worktrees_elsewhere_is_never_clean() {
     let work = [on_no_branch(1), Unchecked];
     assert_eq!(folder.found("all/repo"), only("all/repo", work));
 
-    // Deleted without telling git, which still keeps its commit.
-    fs::remove_dir_all(folder.root.join("all/tree")).unwrap();
-    assert_eq!(
-        folder.found("all/repo"),
-        only("all/repo", [on_no_branch(1)])
-    );
+    // Git isn't told when one is moved, and it goes on working.
+    fs::rename(folder.root.join("all/tree"), folder.root.join("moved")).unwrap();
+    folder.git("moved", &["status"]);
+    let work = only("all/repo", [on_no_branch(1), Unchecked]);
+    assert_eq!(folder.found("all/repo"), work);
+    assert_eq!(folder.found("all"), work);
+    fs::remove_dir_all(folder.root.join("moved")).unwrap();
     folder.git("all/repo", &["worktree", "prune"]);
     assert_eq!(folder.found("all/repo"), NOTHING);
 }
@@ -504,6 +505,12 @@ fn repos_without_a_working_folder_are_checked_too() {
     folder.git("project", &["fetch", "-q"]);
     folder.git("project", &["worktree", "add", "-q", "main"]);
     assert_eq!(folder.found("project"), NOTHING);
+    folder.write("project/notes", "");
+    assert_eq!(
+        folder.found("project"),
+        only("project", [Untracked { files: 1 }])
+    );
+    folder.remove("project/notes");
     folder.write("project/main/new", "");
     assert_eq!(
         folder.found("project"),
@@ -550,6 +557,70 @@ fn submodules_have_work_of_their_own() {
     // They stay there without a working folder.
     folder.git("repo", &["submodule", "--quiet", "deinit", "-f", "part"]);
     assert_eq!(folder.found("repo"), only(store, [unpushed("main", 1)]));
+}
+
+#[test]
+fn a_submodule_in_a_linked_worktree_goes_with_it() {
+    let folder = with_submodule();
+    folder.git("repo", &["worktree", "add", "-q", "../tree"]);
+    folder.git("tree", &["submodule", "--quiet", "update", "--init"]);
+    assert_eq!(folder.found("tree"), NOTHING);
+
+    folder.git("tree/part", &["checkout", "-qb", "topic"]);
+    folder.commit("tree/part");
+    folder.write("tree/part/new", "stash me");
+    folder.git("tree/part", &["stash", "-u"]);
+    folder.commit("tree");
+
+    let work = [unpushed("topic", 1), Stashes { count: 1 }];
+    assert_eq!(folder.found("tree"), only("tree/part", work));
+    // Git keeps them as long as there is the worktree.
+    assert_eq!(folder.found("tree/part"), NOTHING);
+}
+
+#[test]
+fn refs_that_only_a_worktree_has_count() {
+    let folder = Folder::new();
+    folder.clean("all/repo");
+    folder.git("all/repo", &["worktree", "add", "-q", "../tree"]);
+    folder.git("all/tree", &["checkout", "-q", "--detach"]);
+    folder.commit("all/tree");
+    folder.git("all/tree", &["update-ref", "refs/worktree/mine", "HEAD"]);
+    folder.git("all/tree", &["checkout", "-q", "tree"]);
+
+    assert_eq!(folder.found("all"), only("all/repo", [on_no_branch(1)]));
+}
+
+#[test]
+fn an_empty_folder_is_no_remote() {
+    let folder = Folder::new();
+    folder.clean("repo");
+    fs::create_dir(folder.root.join("empty")).unwrap();
+    folder.git("repo", &["remote", "set-url", "origin", "../empty"]);
+
+    assert_eq!(
+        folder.found("repo"),
+        only("repo", [unpushed("main", 1), NoRemote])
+    );
+}
+
+#[test]
+fn an_endless_path_in_an_index_is_not_followed() {
+    let folder = Folder::new();
+    folder.clean("repo");
+    let path = [&b"a/".repeat(200_000)[..], b"a"].concat();
+    let mut index = b"DIRC\0\0\0\x02\0\0\0\x01".to_vec();
+    index.extend([0; 24]);
+    index.extend(0o100_644_u32.to_be_bytes());
+    index.extend([0; 12 + 20]);
+    index.extend(0xfff_u16.to_be_bytes());
+    index.extend(&path);
+    let entry = 62 + path.len();
+    index.resize(12 + (entry + 1).next_multiple_of(8), 0);
+    index.extend([0; 20]);
+    fs::write(folder.root.join("repo/.git/index"), index).unwrap();
+
+    assert_eq!(folder.found("repo"), only("repo", [Unchecked]));
 }
 
 #[test]
