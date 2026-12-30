@@ -14,8 +14,8 @@ const PRINT_LIMIT: u64 = 256 << 20;
 
 pub(crate) trait Programs: Debug + Send + Sync {
     /// Runs a program to its end, whether it succeeds or not. Only programs
-    /// that can't be started, take too long or print too much are errors. The program can read
-    /// no input, and what it prints as errors is dropped.
+    /// that can't be started, take too long or print too much are errors. The
+    /// program can read no input, and what it prints as errors is dropped.
     fn finish(&self, command: Command) -> io::Result<Ended>;
 
     /// Moves what is at `path` to the user's Trash, and returns where it is
