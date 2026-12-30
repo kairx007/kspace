@@ -1032,6 +1032,10 @@ fn exploring_a_real_folder() {
     screen.wait_for("Scan finished, partly unreadable: 8 items, 10.0 MB found ");
     // So that the temporary folder can be removed.
     lock(0o700).unwrap();
+    // The cursor stays on whatever was found first.
+    for _ in 0..3 {
+        screen.press('k');
+    }
 
     screen.assert_names(&["shop/", "movie.mov", "locked/"]);
     let text = screen.text();
