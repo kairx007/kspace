@@ -2,10 +2,11 @@
 //!
 //! A repo is not to be trusted: its settings can make git start any program,
 //! hide work or reach a server. So git never sees a repo's folder as a repo.
-//! This reads the repo's own files, refs and settings directly, and compares
+//! This finds the repo's own files, refs and settings by itself, and compares
 //! files by what they are, whatever git was told to ignore about them. Only
-//! what takes git's knowledge of its stored objects or of `.gitignore` files is
-//! left to git, which then works from a [`StandIn`].
+//! what takes git's knowledge of its formats is left to git, such as its stored
+//! objects, `.gitignore` files and the text of settings. It then works from a
+//! [`StandIn`](stand_in::StandIn).
 //!
 //! Whatever isn't understood, can't be read or takes too long is reported as
 //! [`UnsavedWork::Unchecked`], and never left out.
@@ -56,7 +57,8 @@ impl From<Errno> for Unclear {
 
 /// Tells which Unsaved Work deleting the item at `path` would lose: in repos
 /// that it is, holds, or is a part of. There is one warning for each kind of
-/// work in each repo, always in the same order.
+/// work in each repo, and for each branch with unpushed commits, always in the
+/// same order.
 ///
 /// `path` must be a full path that doesn't lead through symbolic links, and
 /// may be a file. This can take up to a minute or so, changes nothing, and
@@ -219,15 +221,7 @@ impl<'s, 'a> Check<'s, 'a> {
                     continue;
                 }
             };
-            let has = |name: &str, kinds: &[Kind]| {
-                let mut entries = entries.iter();
-                entries.any(|e| e.name.eq_ignore_ascii_case(name) && kinds.contains(&e.kind))
-            };
-            // Without `HEAD` it is a damaged one, or no repo at all.
-            let has_branches = || folder.join("refs/heads").symlink_metadata().is_ok();
-            if has("objects", &[Kind::Folder, Kind::Link])
-                && (has("HEAD", &[Kind::File, Kind::Link]) || has_branches())
-            {
+            if is_store(&folder) {
                 repos.stores.push(folder.clone());
             } else if is_git(folder.file_name()) {
                 // Damaged, or something else altogether.
@@ -264,7 +258,7 @@ impl<'s, 'a> Check<'s, 'a> {
         if remotes.is_empty() {
             self.add(name, UnsavedWork::NoRemote);
         }
-        let refs = store.refs(Some(&remotes))?;
+        let refs = store.refs(&remotes)?;
         let stashes = store.stashes()?;
         if stashes > 0 {
             self.add(name, UnsavedWork::Stashes { count: stashes });
@@ -306,10 +300,6 @@ impl<'s, 'a> Check<'s, 'a> {
 
     /// Reports what is lost of the repos that the item is a part of.
     fn around(&mut self, finder: &mut Finder<'_, 'a>, repos: &Repos) {
-        let is_store = |folder: &Path| {
-            let is_there = |name| folder.join(name).symlink_metadata().is_ok();
-            is_git(folder.file_name()) || (is_there("objects") && is_there("HEAD"))
-        };
         let own = |list: &[PathBuf]| list.iter().any(|path| path == self.item);
         let is_repo = own(&repos.working) || own(&repos.stores);
         if is_git(self.item.file_name()) && !own(&repos.stores) {
@@ -321,7 +311,7 @@ impl<'s, 'a> Check<'s, 'a> {
         // Whether another repo is between the item and the folder around it.
         let mut within_other = is_repo;
         for folder in self.item.ancestors().skip(1) {
-            if is_store(folder) {
+            if is_git(folder.file_name()) || is_store(folder) {
                 // Nothing tells what losing a part of this does. A submodule's
                 // is whole, though.
                 if !within_other {
@@ -427,6 +417,13 @@ impl<'s, 'a> Check<'s, 'a> {
             .map(|(repo, work)| Warning::UnsavedWork { repo, work })
             .collect()
     }
+}
+
+/// Whether a folder has what git keeps about a repo. Without `HEAD` that is a
+/// damaged one, while a folder with only the other names is no repo at all.
+fn is_store(folder: &Path) -> bool {
+    let has = |name| folder.join(name).symlink_metadata().is_ok();
+    has("objects") && (has("HEAD") || has("refs/heads"))
 }
 
 /// Whether this is the name of what makes a folder a repo. On most disks,

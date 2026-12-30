@@ -17,7 +17,7 @@ use crate::places::{self, Resolved};
 const TEXT_LIMIT: u64 = 64 << 20;
 
 /// How many repos may lend each other objects in a row, as in git.
-const LENDERS: usize = 5;
+const LENDERS_LIMIT: usize = 5;
 
 /// The repos met during a check. Each is opened only once, as all its worktrees
 /// share it.
@@ -146,7 +146,7 @@ impl<'a> Store<'a> {
     /// that git couldn't read without leaving this Mac.
     pub(super) fn open(look: &'a Look, path: &Path) -> Result<Self> {
         let objects = look.resolve(&path.join("objects"))?;
-        check_objects(look, &objects, LENDERS)?;
+        check_objects(look, &objects, LENDERS_LIMIT)?;
         let git = StandIn::new(look, objects)?;
         let settings = match optional(&path.join("config"))? {
             Some(content) => git.settings(&content)?,
@@ -367,14 +367,12 @@ impl<'a> Store<'a> {
         }
     }
 
-    /// Sorts the refs out, and tells git about them. Without `remotes`, all
-    /// that were on one count as such.
-    pub(super) fn refs(&self, remotes: Option<&Remotes>) -> Result<Refs> {
+    /// Sorts the refs out by whether their remote is still there.
+    pub(super) fn refs(&self, remotes: &Remotes) -> Result<Refs> {
         let mut refs = Refs {
             list: Vec::new(),
             only_commits: true,
         };
-        let gone = remotes.map_or(&[][..], |remotes| &remotes.gone);
         for (name, hash) in &self.refs {
             let kind = if let Some(name) = name.strip_prefix(b"refs/heads/") {
                 RefKind::Branch(String::from_utf8_lossy(name).into_owned())
@@ -385,7 +383,7 @@ impl<'a> Store<'a> {
                     let rest = name.strip_prefix(gone.as_slice());
                     rest.is_some_and(|rest| rest.starts_with(b"/"))
                 };
-                if gone.iter().any(is_gone) {
+                if remotes.gone.iter().any(is_gone) {
                     RefKind::Other
                 } else {
                     RefKind::Remote
@@ -403,9 +401,7 @@ impl<'a> Store<'a> {
             refs.list
                 .extend(hash?.into_iter().map(|hash| (RefKind::Other, hash)));
         }
-        let named = refs.list.iter().enumerate();
-        let named = named.map(|(number, (kind, hash))| (kind.stand_in(number), hash.as_str()));
-        self.git.set_refs(named)?;
+        self.show(&refs)?;
         // This fails if anything is missing.
         let format = "--format=%(refname) %(objecttype) %(*objecttype)";
         let printed = self.git.run(["for-each-ref", format])?;
@@ -419,6 +415,13 @@ impl<'a> Store<'a> {
             name.starts_with("refs/remotes/") || words.any(|kind| kind == "commit")
         });
         Ok(refs)
+    }
+
+    /// Makes these the refs that git knows, instead of any before.
+    fn show(&self, refs: &Refs) -> Result<()> {
+        let named = refs.list.iter().enumerate();
+        let named = named.map(|(number, (kind, hash))| (kind.stand_in(number), hash.as_str()));
+        Ok(self.git.set_refs(named)?)
     }
 
     /// The commits that one working folder keeps from being lost, other than
@@ -492,6 +495,7 @@ impl<'a> Store<'a> {
     /// How many commits of each branch, and of anything else for `None`, are
     /// on no remote. Those of a branch count only for the branch.
     pub(super) fn unpushed(&self, refs: &Refs) -> Result<Vec<(Option<String>, u64)>> {
+        self.show(refs)?;
         let mut unpushed = Vec::new();
         if self.git.count(&["--branches", "--not", "--remotes"])? > 0 {
             for (number, (kind, _)) in refs.list.iter().enumerate() {

@@ -20,7 +20,7 @@ use crate::protected::Protected;
 use crate::tree::EntryKind;
 
 /// The most ignored files to name for one repo.
-const NAMES: usize = 100;
+const NAMES_LIMIT: usize = 100;
 
 /// What is lost of the files in a working folder.
 #[derive(Default)]
@@ -229,9 +229,15 @@ impl<'s, 'a> Finder<'s, 'a> {
         search.finish()
     }
 
-    /// Whether a detector recognises this, and not only by its name, which any
-    /// folder of someone's work could have.
-    fn is_reclaimable(&self, path: &Path, kind: EntryKind) -> bool {
+    /// Whether a detector recognises this, and has evidence. What only has the
+    /// name of a reclaimable item could be anyone's work, so it counts too.
+    fn is_surely_reclaimable(&self, path: &Path, kind: Kind) -> bool {
+        let kind = match kind {
+            Kind::Folder | Kind::Closed => EntryKind::Folder,
+            Kind::Link => EntryKind::SymbolicLink,
+            Kind::File => EntryKind::File,
+            Kind::Other => EntryKind::Other,
+        };
         let (detectors, places) = self.recogniser.get_or_init(|| {
             let mac = self.look.mac;
             let places = Places::usual(mac, &Protected::read(mac)).with_all_paths(mac);
@@ -263,7 +269,7 @@ struct Other {
     path: PathBuf,
     kind: Kind,
     /// Whether it is in a reclaimable item.
-    in_item: bool,
+    in_reclaimable: bool,
 }
 
 impl Search<'_, '_> {
@@ -271,8 +277,8 @@ impl Search<'_, '_> {
         self.ignored.sort_unstable();
         self.ignored.dedup();
         if !self.ignored.is_empty() {
-            let more = self.ignored.len().saturating_sub(NAMES) as u64;
-            self.ignored.truncate(NAMES);
+            let more = self.ignored.len().saturating_sub(NAMES_LIMIT) as u64;
+            self.ignored.truncate(NAMES_LIMIT);
             self.found.ignored = Some(UnsavedWork::Ignored {
                 names: self.ignored,
                 more,
@@ -534,7 +540,7 @@ impl Search<'_, '_> {
             self.among_tracked(&mut others)?;
         } else {
             let stat = rustix::fs::lstat(self.finder.item)?;
-            let in_item = self.item_around();
+            let in_reclaimable = self.reclaimable_around();
             let kind = match FileType::from_raw_mode(stat.st_mode) {
                 FileType::RegularFile => Kind::File,
                 FileType::Symlink => Kind::Link,
@@ -547,7 +553,7 @@ impl Search<'_, '_> {
                 others.push(Other {
                     path: self.inside.into(),
                     kind,
-                    in_item,
+                    in_reclaimable,
                 });
             }
         }
@@ -559,18 +565,14 @@ impl Search<'_, '_> {
             let mut inside = Vec::new();
             for other in others {
                 let path = self.working.join(&other.path);
-                let kind = match other.kind {
-                    Kind::Folder => EntryKind::Folder,
-                    Kind::Link => EntryKind::SymbolicLink,
-                    _ => EntryKind::File,
-                };
-                let in_item = other.in_item || self.finder.is_reclaimable(&path, kind);
+                let in_reclaimable =
+                    other.in_reclaimable || self.finder.is_surely_reclaimable(&path, other.kind);
                 if ignored.contains(&other.path) {
-                    if !in_item {
+                    if !in_reclaimable {
                         self.add_ignored(other);
                     }
                 } else if other.kind == Kind::Folder {
-                    if self.list(&other.path, in_item, &mut inside).is_err() {
+                    if self.list(&other.path, in_reclaimable, &mut inside).is_err() {
                         self.found.complete = false;
                     }
                 } else {
@@ -600,13 +602,13 @@ impl Search<'_, '_> {
     }
 
     /// Whether the item is in a reclaimable one that is in the same repo.
-    fn item_around(&self) -> bool {
+    fn reclaimable_around(&self) -> bool {
         if self.inside.as_os_str().is_empty() {
             return false;
         }
         let around = self.finder.item.ancestors().skip(1);
         let mut around = around.take_while(|folder| *folder != self.working);
-        around.any(|folder| self.finder.is_reclaimable(folder, EntryKind::Folder))
+        around.any(|folder| self.finder.is_surely_reclaimable(folder, Kind::Folder))
     }
 
     fn is_tracked(&self, path: &Path, stat: &Stat) -> bool {
@@ -625,10 +627,10 @@ impl Search<'_, '_> {
     /// Adds what isn't tracked in the folders that hold tracked files.
     fn among_tracked(&mut self, others: &mut Vec<Other>) -> Result<()> {
         let tracked: HashSet<_> = self.folders.values().flatten().copied().collect();
-        let mut waiting = vec![(self.inside.to_path_buf(), self.item_around())];
-        while let Some((folder, in_item)) = waiting.pop() {
+        let mut waiting = vec![(self.inside.to_path_buf(), self.reclaimable_around())];
+        while let Some((folder, in_reclaimable)) = waiting.pop() {
             let mut found = Vec::new();
-            if self.list(&folder, in_item, &mut found).is_err() {
+            if self.list(&folder, in_reclaimable, &mut found).is_err() {
                 self.found.complete = false;
                 continue;
             }
@@ -637,8 +639,9 @@ impl Search<'_, '_> {
                 let is_tracked = other.kind == Kind::Folder
                     && rustix::fs::lstat(&path).is_ok_and(|stat| tracked.contains(&id(&stat)));
                 if is_tracked {
-                    let in_item = in_item || self.finder.is_reclaimable(&path, EntryKind::Folder);
-                    waiting.push((other.path, in_item));
+                    let in_reclaimable =
+                        in_reclaimable || self.finder.is_surely_reclaimable(&path, Kind::Folder);
+                    waiting.push((other.path, in_reclaimable));
                 } else {
                     others.push(other);
                 }
@@ -649,12 +652,13 @@ impl Search<'_, '_> {
 
     /// Adds everything in a folder that is neither a tracked file nor another
     /// repo.
-    fn list(&mut self, folder: &Path, in_item: bool, others: &mut Vec<Other>) -> Result<()> {
+    fn list(&mut self, folder: &Path, in_reclaimable: bool, others: &mut Vec<Other>) -> Result<()> {
         let look = self.finder.look;
         let entries = look.list(&self.boundaries, &self.working.join(folder), true)?;
         for entry in entries {
             let path = folder.join(&entry.name);
             let stat = entry.stat.as_ref();
+            // What the Finder leaves is nobody's work.
             if is_git(Some(&entry.name)) || entry.name == ".DS_Store" {
                 continue;
             }
@@ -669,7 +673,7 @@ impl Search<'_, '_> {
                 kind => others.push(Other {
                     path,
                     kind,
-                    in_item,
+                    in_reclaimable,
                 }),
             }
         }
@@ -703,11 +707,7 @@ impl Search<'_, '_> {
         };
         for entry in entries {
             let path = self.working.join(&entry.path);
-            let kind = match entry.kind {
-                Kind::Folder => EntryKind::Folder,
-                _ => EntryKind::File,
-            };
-            if self.finder.is_reclaimable(&path, kind) {
+            if self.finder.is_surely_reclaimable(&path, entry.kind) {
                 work.is_all = false;
             } else if entry.kind == Kind::Folder {
                 let inside = self.in_ignored(&entry.path)?;

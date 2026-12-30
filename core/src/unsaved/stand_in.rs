@@ -86,7 +86,7 @@ impl<'a> StandIn<'a> {
         self.folder.join(name)
     }
 
-    /// Adds a file for git to find: `shallow`, `info/exclude` or `excludes`.
+    /// Writes a file for git to find, such as `shallow` or `info/exclude`.
     pub(super) fn write(&self, name: &str, content: &[u8]) -> io::Result<()> {
         fs::write(self.path(name), content)
     }
