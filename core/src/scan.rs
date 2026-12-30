@@ -54,6 +54,7 @@ pub struct MacSummary {
     pub found: u64,
     /// Likely causes of the unaccounted space.
     pub causes: Vec<Cause>,
+    /// Disks left out, apart from volumes that are among the causes.
     pub skipped_disks: Vec<SkippedDisk>,
 }
 
@@ -80,6 +81,8 @@ pub enum Cause {
     SystemVolume {
         name: String,
         size: u64,
+        /// Where it is attached, if it is.
+        path: Option<PathBuf>,
     },
 }
 
@@ -171,16 +174,30 @@ impl Scan {
     /// scan of anything else.
     pub fn summary(&self) -> Option<MacSummary> {
         let usage = self.usage.as_ref()?;
-        let unreadable = self
-            .unreadable
-            .iter()
-            .map(|&(reason, count)| Cause::UnreadableFolders { reason, count });
+        let mut causes = self.unreadable_folders();
+        causes.extend(usage.causes.iter().cloned());
+        let is_cause = |disk: &SkippedDisk| {
+            causes.iter().any(|cause| {
+                matches!(cause, Cause::SystemVolume { path: Some(path), .. } if *path == disk.path)
+            })
+        };
+        let mut skipped_disks = self.skipped_disks();
+        skipped_disks.retain(|disk| !is_cause(disk));
         Some(MacSummary {
             used: usage.used,
             found: self.tree.root().size,
-            causes: unreadable.chain(usage.causes.iter().cloned()).collect(),
-            skipped_disks: self.skipped_disks(),
+            causes,
+            skipped_disks,
         })
+    }
+
+    /// The unreadable folders found so far, one [`Cause::UnreadableFolders`]
+    /// for each reason, in any scan at any time.
+    pub fn unreadable_folders(&self) -> Vec<Cause> {
+        self.unreadable
+            .iter()
+            .map(|&(reason, count)| Cause::UnreadableFolders { reason, count })
+            .collect()
     }
 
     /// Other disks found and left out so far, in any scan at any time.

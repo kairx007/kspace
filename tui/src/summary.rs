@@ -4,7 +4,7 @@
 use std::ffi::OsStr;
 use std::path::Path;
 
-use kspace_core::{Cause, EntryId, EntryKind, Scan, ScanState, Tree, Unreadable};
+use kspace_core::{Cause, DiskKind, Scan, ScanState, SkippedDisk, Unreadable};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::Stylize;
@@ -90,7 +90,7 @@ fn write(scan: &Scan) -> Vec<String> {
     // Low windows have no other place that tells how the scan ended.
     let mut lines = vec![status::scan(scan)];
     let mut heading = "Not counted in this scan";
-    let causes = if let Some(summary) = &summary {
+    let (causes, disks) = if let Some(summary) = &summary {
         let unaccounted = summary.unaccounted();
         lines.push(format!(
             "Used: {}, as reported by macOS",
@@ -106,11 +106,11 @@ fn write(scan: &Scan) -> Vec<String> {
         if unaccounted > 0 {
             heading = "Likely causes";
         }
-        summary.causes.clone()
+        (summary.causes.clone(), summary.skipped_disks.clone())
     } else {
         lines.push(found);
         lines.push(why_no_comparison(scan).into());
-        unreadable_folders(scan.tree())
+        (scan.unreadable_folders(), scan.skipped_disks())
     };
 
     if !causes.is_empty() {
@@ -119,13 +119,19 @@ fn write(scan: &Scan) -> Vec<String> {
         section(&mut lines, heading, ["None found".into()]);
     }
 
-    let disks = scan.skipped_disks();
+    let (volumes, disks): (Vec<_>, Vec<_>) = disks
+        .iter()
+        .partition(|disk| disk.kind == DiskKind::SystemVolume);
+    let path = |disk: &SkippedDisk| printable(disk.path.as_os_str());
     if !disks.is_empty() {
-        let disks = disks.iter().map(|disk| {
-            let path = printable(disk.path.as_os_str());
-            format!("{path}: {}", status::disk(disk.kind))
-        });
+        let disks = disks
+            .iter()
+            .map(|disk| format!("{}: {}", path(disk), status::disk(disk.kind)));
         section(&mut lines, "Skipped disks", disks);
+    }
+    if !volumes.is_empty() {
+        let volumes = volumes.iter().map(|volume| path(volume));
+        section(&mut lines, "Skipped macOS volumes", volumes);
     }
 
     let needs_full_disk_access = |cause: &Cause| {
@@ -178,39 +184,11 @@ fn cause(cause: &Cause) -> String {
             let snapshots = count(*snapshots, "local snapshot", "local snapshots");
             format!("{snapshots}, whose size macOS doesn't tell")
         }
-        Cause::SystemVolume { name, size: bytes } => {
+        Cause::SystemVolume {
+            name, size: bytes, ..
+        } => {
             let name = printable(OsStr::new(name));
             format!("macOS volume {name}, {}", size(*bytes))
         }
     }
-}
-
-/// Counts the unreadable folders for each reason. A scan of the whole Mac
-/// lists them among its causes, but only once it has finished.
-fn unreadable_folders(tree: &Tree) -> Vec<Cause> {
-    let mut causes: Vec<Cause> = Vec::new();
-    let mut folders = vec![EntryId::ROOT];
-    while let Some(id) = folders.pop() {
-        let folder = tree.entry(id);
-        if let Some(found) = folder.unreadable {
-            let same = causes.iter_mut().find_map(|cause| match cause {
-                Cause::UnreadableFolders { reason, count } if *reason == found => Some(count),
-                _ => None,
-            });
-            match same {
-                Some(count) => *count += 1,
-                None => causes.push(Cause::UnreadableFolders {
-                    reason: found,
-                    count: 1,
-                }),
-            }
-        }
-        // Skips most of a big tree.
-        if folder.unreadable_inside {
-            let inside = tree.children(id);
-            let inside = inside.filter(|entry| entry.kind == EntryKind::Folder);
-            folders.extend(inside.map(|entry| entry.id));
-        }
-    }
-    causes
 }

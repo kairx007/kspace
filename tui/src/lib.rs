@@ -14,6 +14,7 @@ use std::{io, panic, thread};
 
 use kspace_core::Scan;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+use ratatui::crossterm::terminal::is_raw_mode_enabled;
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::browser::Browser;
@@ -27,6 +28,9 @@ pub struct App {
     browser: Browser,
     /// Shown instead of the browser while it is open.
     summary: Option<Summary>,
+    /// Whether any key was pressed. Until then nobody is browsing, so the
+    /// summary can open by itself.
+    in_use: bool,
     should_quit: bool,
 }
 
@@ -36,6 +40,7 @@ impl App {
             browser: Browser::new(scan.tree()),
             scan,
             summary: None,
+            in_use: false,
             should_quit: false,
         }
     }
@@ -46,12 +51,16 @@ impl App {
         self.browser.refresh(&self.scan, changed);
         if let Some(summary) = &mut self.summary {
             summary.refresh(&self.scan, changed);
+        } else if changed && !self.in_use && self.scan.summary().is_some() {
+            // Nothing changes after a scan has finished, so this happens once.
+            self.summary = Some(Summary::new(&self.scan));
         }
         changed
     }
 
     pub fn press(&mut self, key: KeyEvent) {
         use KeyCode::{Char, Down, Enter, Esc, Left, Right, Up};
+        self.in_use = true;
         if key.code == Char('q') {
             self.should_quit = true;
         } else if let Some(summary) = &mut self.summary {
@@ -90,10 +99,22 @@ impl App {
 /// terminal is left as it was, even after a panic.
 pub fn run(app: App) -> io::Result<()> {
     let crashes = Arc::default();
-    let result = ratatui::run(|terminal| {
-        hold_background_crashes(&crashes);
-        show(terminal, app)
-    });
+    let result = match ratatui::try_init() {
+        Ok(mut terminal) => {
+            hold_background_crashes(&crashes);
+            let result = show(&mut terminal, app);
+            ratatui::restore();
+            result
+        }
+        Err(error) => {
+            // It may have been taken over in part. If not, restoring it would
+            // move the cursor over earlier text.
+            if is_raw_mode_enabled().unwrap_or(false) {
+                ratatui::restore();
+            }
+            Err(error)
+        }
+    };
     print_held(&crashes);
     result
 }

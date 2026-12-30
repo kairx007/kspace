@@ -35,6 +35,8 @@ pub enum DiskKind {
     External,
     Network,
     DiskImage,
+    /// A volume macOS keeps for itself, which users don't think of as a disk.
+    SystemVolume,
     /// Anything else that isn't part of the scanned disk.
     Other,
 }

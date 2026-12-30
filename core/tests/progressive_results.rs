@@ -180,6 +180,7 @@ fn whole_mac_sample_explains_unaccounted_space() {
     assert_eq!(
         disks,
         [
+            ("/System/Volumes/Hardware", DiskKind::SystemVolume),
             ("/Volumes/Backup", DiskKind::External),
             ("/Volumes/Team Share", DiskKind::Network),
             ("/Volumes/Installer", DiskKind::DiskImage),

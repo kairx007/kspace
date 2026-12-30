@@ -31,12 +31,12 @@ pub enum StartError {
 
 impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Paths are quoted with anything unprintable escaped, so that no name
+        // can disturb the terminal.
         match self {
-            Self::NotFound(path) => write!(f, "{} doesn't exist", path.display()),
-            Self::NotAFolder(path) => write!(f, "{} is not a folder", path.display()),
-            Self::Other { path, source } => {
-                write!(f, "{} can't be scanned: {source}", path.display())
-            }
+            Self::NotFound(path) => write!(f, "{path:?} doesn't exist"),
+            Self::NotAFolder(path) => write!(f, "{path:?} is not a folder"),
+            Self::Other { path, source } => write!(f, "{path:?} can't be scanned: {source}"),
         }
     }
 }
@@ -245,7 +245,9 @@ impl<C: Fn(&Stat) -> bool> Walk<'_, C> {
             Boundary::Repeated => return Ok(None),
             Boundary::Empty => EntryKind::Folder,
             Boundary::Skip(kind) => EntryKind::SkippedDisk(*kind),
-            Boundary::SkipDevice(device) => EntryKind::SkippedDisk(self.mac.disk_kind(device)),
+            Boundary::SkipDevice { device, otherwise } => {
+                EntryKind::SkippedDisk(self.mac.disk_kind(device).unwrap_or(*otherwise))
+            }
         };
         Ok(Some(Found::unopened(name, kind)))
     }
