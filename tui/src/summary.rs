@@ -15,7 +15,7 @@ use crate::pace::Pace;
 use crate::status;
 use crate::text::{self, count, keep_end, printable, size};
 
-const KEYS: &str = "↑↓ scroll  s back  q quit";
+const KEYS: [&str; 3] = ["↑↓ scroll", "s back", "q quit"];
 
 pub(crate) struct Summary {
     lines: Vec<String>,
@@ -75,7 +75,7 @@ impl Summary {
         let heading = format!("Summary of {}", printable(scan.tree().root().name));
         frame.render_widget(keep_end(&heading, title.width).bold(), title);
         let more = if self.top < last_top { "↓ more" } else { "" };
-        footer::draw(more, KEYS, frame, bottom);
+        footer::draw(more, &KEYS, frame, bottom);
     }
 }
 

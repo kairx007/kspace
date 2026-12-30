@@ -39,10 +39,10 @@ pub(crate) fn scan(scan: &Scan) -> String {
     }
 }
 
-/// A folder's size as a total that says when it is too low, in at most `max`
-/// columns.
-pub(crate) fn total(folder: &Entry, state: ScanState, max: u16) -> String {
-    let size = text::size(folder.size);
+/// A size as a total that says when it is too low because `folder` isn't
+/// completely scanned, in at most `max` columns.
+pub(crate) fn total(size: u64, folder: &Entry, state: ScanState, max: u16) -> String {
+    let size = text::size(size);
     let (long, short) = if !folder.finished && state == ScanState::Running {
         (format!("{size} so far"), format!("{size}…"))
     } else if is_incomplete(folder) {
