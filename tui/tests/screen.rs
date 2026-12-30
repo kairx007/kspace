@@ -4,8 +4,12 @@
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use kspace_core::{EntryId, EntryKind, NewEntry, Scan, Unreadable, sample};
+use kspace_core::{
+    Cause, DiskKind, EntryId, EntryKind, MacUsage, NewEntry, Reporter, Scan, Unreadable, sample,
+};
 use kspace_tui::App;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -36,16 +40,41 @@ impl Screen {
         self.app.press(KeyEvent::from(code));
     }
 
-    /// The row of the selected entry, without its marker.
+    /// The row of the selected entry, without its first two columns.
     #[track_caller]
     fn selected(&mut self) -> String {
         let text = self.text();
-        let mut rows = text.lines().filter_map(|row| row.strip_prefix("\"> "));
+        let mut rows = text.lines().filter_map(|row| row.strip_prefix("\">"));
         let row = rows
             .next()
             .unwrap_or_else(|| panic!("no selection in\n{text}"));
         assert_eq!(rows.next(), None, "two selections in\n{text}");
-        row.trim_end_matches('"').trim_end().to_owned()
+        let row = row.trim_end_matches('"').trim_end();
+        row.chars().skip(1).collect()
+    }
+
+    /// The first entry on screen.
+    fn top_row(&mut self) -> String {
+        self.text().lines().nth(1).unwrap().to_owned()
+    }
+
+    /// Keeps looking for new results until the text appears.
+    #[track_caller]
+    fn wait_for(&mut self, expected: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.text().contains(expected) {
+            let text = self.text();
+            assert!(Instant::now() < deadline, "no {expected:?} in\n{text}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Checks the whole screen.
+    #[track_caller]
+    fn assert_rows(&mut self, expected: &[&str]) {
+        let expected: String = expected.iter().map(|row| format!("\"{row}\"\n")).collect();
+        let text = self.text();
+        assert!(text == expected, "expected\n{expected}\nbut got\n{text}");
     }
 
     /// Checks the names on screen from top to bottom.
@@ -54,17 +83,26 @@ impl Screen {
         let text = self.text();
         let rows = text.lines().map(|row| row.trim_matches('"').trim_end());
         let list = rows.skip(1).take_while(|row| !row.is_empty());
-        let names: Vec<_> = list.filter_map(|row| row.rsplit(' ').next()).collect();
+        // The name starts in column 22, and may have a note after it.
+        let names: Vec<_> = list
+            .filter(|row| row.chars().count() > 22 && !row.starts_with("Scan"))
+            .map(|row| {
+                row.chars()
+                    .skip(22)
+                    .take_while(|&c| c != ' ')
+                    .collect::<String>()
+            })
+            .collect();
         assert_eq!(names, expected, "in\n{text}");
     }
 
     #[track_caller]
     fn assert_selected(&mut self, name: &str) {
         let row = self.selected();
-        assert!(
-            row.ends_with(&format!(" {name}")),
-            "selected {row:?}, not {name}"
-        );
+        // The name comes after the size and the bar, before any note.
+        let selected: String = row.chars().skip(20).collect();
+        let selected = selected.split("  ").next().unwrap();
+        assert_eq!(selected, name, "in {row:?}");
     }
 
     /// Takes in new results and redraws.
@@ -167,6 +205,82 @@ fn new_results_are_sorted_in_and_the_selection_stays_on_its_entry() {
 }
 
 #[test]
+fn the_first_selection_stays_on_its_entry_before_any_key_press() {
+    let (scan, reporter) = Scan::channel(Path::new("/files"), 0);
+    let mut screen = Screen::new(scan);
+    reporter.entries(EntryId::ROOT, vec![new_entry("first", EntryKind::File, 1)]);
+    screen.assert_selected("first");
+
+    reporter.entries(EntryId::ROOT, vec![new_entry("bigger", EntryKind::File, 2)]);
+
+    screen.assert_names(&["bigger", "first"]);
+    screen.assert_selected("first");
+}
+
+#[test]
+fn a_folder_still_being_scanned_shows_that_something_inside_is_unreadable() {
+    let (scan, reporter) = Scan::channel(Path::new("/files"), 0);
+    let folder = reporter.entries(
+        EntryId::ROOT,
+        vec![new_entry("folder", EntryKind::Folder, 0)],
+    );
+    let inside = reporter.entries(folder[0], vec![new_entry("no", EntryKind::Folder, 0)]);
+    reporter.folder_unreadable(inside[0], Unreadable::Other);
+
+    let text = Screen::new(scan).text();
+
+    assert!(text.contains("\">!     0 B"), "{text}");
+    assert!(
+        text.contains("folder/  scanning, partly unreadable "),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_partly_read_folder_also_explains_full_disk_access() {
+    let (scan, reporter) = half_scanned();
+    let inside = vec![new_entry("seen", EntryKind::File, 1)];
+    let folder = reporter.entries(
+        EntryId::ROOT,
+        vec![new_entry("part", EntryKind::Folder, 9_000)],
+    );
+    reporter.entries(folder[0], inside);
+    reporter.folder_unreadable(folder[0], Unreadable::PrivacyProtection);
+    let mut screen = Screen::new(scan);
+    screen.assert_selected("part/");
+
+    screen.press('l');
+
+    screen.assert_selected("seen");
+    assert!(
+        screen
+            .text()
+            .contains("System Settings > Privacy & Security")
+    );
+}
+
+#[test]
+fn a_summary_in_a_low_window_never_looks_complete_when_it_is_not() {
+    let (running, _reporter) = half_scanned();
+    let (mut cancelled, _other) = half_scanned();
+    while cancelled.update() {}
+    cancelled.cancel();
+    for (scan, state) in [
+        (running, "Scanning…"),
+        (cancelled, "Scan incomplete (cancelled)"),
+    ] {
+        let mut screen = Screen::sized(scan, 60, 1);
+        screen.draw();
+        screen.press('s');
+        let text = screen.text();
+        assert!(text.contains(state), "{text}");
+        screen.press('j');
+        let text = screen.text();
+        assert!(text.contains("Found: at least 4.0 KB"), "{text}");
+    }
+}
+
+#[test]
 fn q_quits() {
     let mut screen = Screen::new(sample::folder());
 
@@ -237,22 +351,21 @@ fn moving_stops_at_both_ends_and_going_up_stops_at_the_scanned_folder() {
 
 #[test]
 fn entries_are_sorted_by_size_with_readable_sizes_and_a_proportion_bar() {
-    let mut screen = Screen::sized(sample::folder(), 60, 10);
+    let mut screen = Screen::sized(sample::folder(), 60, 11);
 
-    let expected = [
+    screen.assert_rows(&[
         "/sample/projects                                            ",
         ">   5.0 GB ████████   engine/                               ",
         "    1.2 GB █▉         shop/                                 ",
-        "   12.0 MB            client-work/                          ",
+        " ! 12.0 MB            client-work/  partly unreadable       ",
         "    8.0 KB            notes.txt                             ",
         "       0 B            current                               ",
         "       0 B            demo.mov                              ",
         "       0 B            dev.sock                              ",
         "       0 B            empty/                                ",
-        "Total 6.2 GB                   ↑↓ move  → open  ← up  q quit",
-    ];
-    let expected: String = expected.map(|row| format!("\"{row:<60}\"\n")).concat();
-    assert_eq!(screen.text(), expected);
+        "Scan finished, partly unreadable: 19 items, 6.2 GB found    ",
+        "At least 6.2 GB     ↑↓ move  → open  ← up  s summary  q quit",
+    ]);
 }
 
 #[test]
@@ -293,13 +406,13 @@ fn the_list_scrolls_while_the_path_and_total_stay() {
 #[test]
 fn a_taller_window_leaves_no_gap_below_the_last_entry() {
     let many = (0..30).map(|n| (format!("file-{n}").into(), 100 - n));
-    let mut screen = Screen::sized(files(many), 60, 10);
+    let mut screen = Screen::sized(files(many), 60, 11);
     for _ in 0..30 {
         screen.press('j');
         screen.text();
     }
 
-    screen.terminal.backend_mut().resize(60, 22);
+    screen.terminal.backend_mut().resize(60, 23);
 
     let text = screen.text();
     assert!(text.contains("file-10 "), "{text}");
@@ -327,7 +440,11 @@ fn a_folder_with_nothing_to_list_says_why() {
     assert!(screen.text().contains("Nothing found yet"));
     reporter.folder_unreadable(EntryId::ROOT, Unreadable::Permission);
     let text = screen.text();
-    assert!(text.contains("This folder couldn't be read"), "{text}");
+    assert!(
+        text.contains("You don't have permission to read this"),
+        "{text}"
+    );
+    assert!(!text.contains("Full Disk Access"), "{text}");
 
     let (scan, reporter) = Scan::channel(Path::new("/files"), 0);
     let cloud = NewEntry {
@@ -420,6 +537,18 @@ fn the_path_and_total_stay_visible_in_small_windows() {
 }
 
 #[test]
+fn a_low_window_leaves_out_the_line_about_the_scan() {
+    let (scan, _reporter) = sample::unfinished();
+    let mut screen = Screen::sized(scan, 40, 3);
+
+    screen.assert_rows(&[
+        "/sample/projects                        ",
+        ">…  5.0 GB ████████   engine/  scanning ",
+        "6.2 GB so far                           ",
+    ]);
+}
+
+#[test]
 fn no_window_is_too_small() {
     let wide = "日本語".repeat(10);
     for width in 0..=45 {
@@ -428,10 +557,11 @@ fn no_window_is_too_small() {
                 sample::folder(),
                 files([]),
                 files([(OsString::from(&wide), u64::MAX)]),
+                sample::whole_mac(),
                 nested([wide.as_str(), "👩‍👩‍👧‍👦", wide.as_str()]),
             ] {
                 let mut screen = Screen::sized(scan, width, height);
-                for key in ['j', 'j', 'k', 'l', 'l', 'j', 'h', 'l'] {
+                for key in ['j', 'j', 'k', 'l', 'l', 'j', 'h', 'l', 's', 'j', 'k'] {
                     screen.draw();
                     screen.press(key);
                 }
@@ -439,4 +569,369 @@ fn no_window_is_too_small() {
             }
         }
     }
+}
+
+#[test]
+fn a_running_scan_shows_progress_and_marks_unfinished_and_unreadable_folders() {
+    let (scan, reporter) = sample::unfinished();
+    let mut screen = Screen::sized(scan, 60, 11);
+
+    screen.assert_rows(&[
+        "/sample/projects                                            ",
+        ">…  5.0 GB ████████   engine/  scanning                     ",
+        "    1.2 GB █▉         shop/                                 ",
+        " ! 12.0 MB            client-work/  partly unreadable       ",
+        "    8.0 KB            notes.txt                             ",
+        "       0 B            current                               ",
+        "       0 B            demo.mov                              ",
+        "       0 B            dev.sock                              ",
+        "       0 B            empty/                                ",
+        "Scanning… 19 items, 6.2 GB found so far                     ",
+        "6.2 GB so far       ↑↓ move  → open  ← up  s summary  q quit",
+    ]);
+
+    let more = vec![new_entry("more", EntryKind::File, 2_000_000_000); 1_500];
+    reporter.entries(EntryId::ROOT, more);
+    let text = screen.text();
+    assert!(
+        text.contains("Scanning… 1,519 items, 3.0 TB found"),
+        "{text}"
+    );
+    screen.assert_selected("engine/");
+}
+
+/// A scan holding one folder still being scanned, and its reporter.
+fn half_scanned() -> (Scan, Reporter) {
+    let (scan, reporter) = Scan::channel(Path::new("/files"), 0);
+    let entries = vec![new_entry("folder", EntryKind::Folder, 4_000)];
+    reporter.entries(EntryId::ROOT, entries);
+    (scan, reporter)
+}
+
+#[test]
+fn a_stopped_scan_never_looks_complete() {
+    let (mut cancelled, _reporter) = half_scanned();
+    while cancelled.update() {}
+    cancelled.cancel();
+    let (failed, reporter) = half_scanned();
+    drop(reporter);
+
+    let mut low = Screen::sized(sample::folder(), 30, 1);
+    assert!(low.text().contains(" 6.2 GB+"), "{}", low.text());
+
+    for (scan, state) in [(cancelled, "cancelled"), (failed, "failed")] {
+        let mut screen = Screen::new(scan);
+        let text = screen.text();
+        let status = format!("Scan incomplete ({state}): 1 item, 4.0 KB found");
+        assert!(text.contains(&status), "{text}");
+        assert!(text.contains(">!  4.0 KB"), "{text}");
+        assert!(text.contains("folder/  not fully scanned"), "{text}");
+        assert!(text.contains("At least 4.0 KB"), "{text}");
+        screen.press('l');
+        let text = screen.text();
+        assert!(text.contains("This folder wasn't fully scanned"), "{text}");
+    }
+}
+
+#[test]
+fn a_complete_scan_says_so() {
+    let mut screen = Screen::new(files([("file".into(), 4_000)]));
+
+    let text = screen.text();
+
+    assert!(
+        text.contains("Scan finished: 1 item, 4.0 KB found "),
+        "{text}"
+    );
+    assert!(text.contains("\"Total 4.0 KB "), "{text}");
+    assert!(!text.contains('!'), "{text}");
+}
+
+#[test]
+fn incomplete_totals_and_folders_stay_marked_in_small_windows() {
+    for (width, height, expected) in [
+        (12, 4, "6.2 GB…"),
+        (30, 1, "6.2 GB…"),
+        (7, 2, "6.2 GB…"),
+        // Cutting off the mark would make the total look complete.
+        (6, 2, "6.2 G…"),
+        (6, 1, "6.2 G…"),
+        (20, 4, "engine/"),
+        (20, 4, ">…"),
+    ] {
+        let (scan, _reporter) = sample::unfinished();
+        let text = Screen::sized(scan, width, height).text();
+        assert!(text.contains(expected), "{width}x{height}:\n{text}");
+    }
+}
+
+#[test]
+fn unreadable_folders_say_why_and_only_privacy_protection_explains_full_disk_access() {
+    for (reason, note, explains) in [
+        (Unreadable::Permission, "no permission", false),
+        (
+            Unreadable::PrivacyProtection,
+            "needs Full Disk Access",
+            true,
+        ),
+        (Unreadable::Other, "couldn't be read", false),
+    ] {
+        let (scan, reporter) = half_scanned();
+        let mut screen = Screen::new(scan);
+        screen.text();
+        let folder = reporter.entries(EntryId::ROOT, vec![new_entry("no", EntryKind::Folder, 0)]);
+        reporter.folder_unreadable(folder[0], reason);
+
+        let text = screen.text();
+        assert!(text.contains(&format!(" no/  {note} ")), "{text}");
+        assert!(text.contains(" !     0 B"), "{text}");
+
+        screen.press('j');
+        screen.press('l');
+        let text = screen.text();
+        assert!(text.contains("/files/no "), "{text}");
+        assert_eq!(
+            text.contains("System Settings > Privacy & Security"),
+            explains,
+            "{text}"
+        );
+        assert_eq!(text.contains("sudo"), explains, "{text}");
+        assert!(text.contains("At least 0 B"), "{text}");
+
+        screen.press('s');
+        let text = screen.text();
+        assert!(text.contains("  1 folder "), "{text}");
+        assert_eq!(text.contains("System Settings"), explains, "{text}");
+    }
+}
+
+#[test]
+fn a_big_folder_catches_up_by_itself_and_at_once_when_the_scan_ends() {
+    let (scan, reporter) = Scan::channel(Path::new("/files"), 0);
+    let mut screen = Screen::new(scan);
+    let many = (0..30_000).map(|n| new_entry(format!("file-{n}"), EntryKind::File, 1_000 + n));
+    reporter.entries(EntryId::ROOT, many.collect());
+    screen.text();
+
+    reporter.entries(
+        EntryId::ROOT,
+        vec![new_entry("late", EntryKind::File, 50_000)],
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // Sorting it in at once every time would hold up a long scan.
+    assert!(!screen.top_row().contains(" late "));
+    // No more results arrive, so nothing but time makes it appear.
+    while !screen.top_row().contains(" late ") {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    reporter.entries(
+        EntryId::ROOT,
+        vec![new_entry("last", EntryKind::File, 60_000)],
+    );
+    drop(reporter);
+    let row = screen.top_row();
+    assert!(row.contains(" last "), "{row}");
+}
+
+#[test]
+fn the_summary_explains_unaccounted_space_and_names_skipped_disks() {
+    let mut screen = Screen::sized(sample::whole_mac(), 90, 32);
+    let text = screen.text();
+    let progress = "partly unreadable: 20 items, 160.0 GB found, 40.0 GB unaccounted ";
+    assert!(text.contains(progress), "{text}");
+
+    let mut screen = Screen::sized(sample::whole_mac(), 72, 32);
+    screen.draw();
+
+    screen.press('s');
+
+    let expected = [
+        "Summary of /",
+        "Scan finished, partly unreadable: 20 items, 160.0 GB found, 40.0 GB",
+        "unaccounted",
+        "Used: 200.0 GB, as reported by macOS",
+        "Found: at least 160.0 GB",
+        "Unaccounted for: 40.0 GB",
+        "",
+        "Likely causes",
+        "  2 folders that need Full Disk Access",
+        "  1 folder without permission to read",
+        "  3 local snapshots, whose size macOS doesn't tell",
+        "  macOS volume Preboot, 8.0 GB",
+        "  macOS volume VM, 4.0 GB",
+        "",
+        "Skipped disks",
+        "  /Volumes/Backup: external disk",
+        "  /Volumes/Team Share: network disk",
+        "  /Volumes/Installer: disk image",
+        "",
+        "Full Disk Access",
+        "  macOS keeps apps without Full Disk Access out of some folders. To",
+        "  grant it:",
+        "  1. Open System Settings > Privacy & Security > Full Disk Access.",
+        "  2. Turn it on for your terminal app.",
+        "  3. Quit and reopen the terminal app, then run kspace again.",
+        "  Using sudo doesn't get around this.",
+    ];
+    let text = screen.text();
+    for (row, expected) in text.lines().zip(expected) {
+        assert_eq!(row.trim_matches('"').trim_end(), expected, "in\n{text}");
+    }
+}
+
+#[test]
+fn the_summary_closes_on_the_same_entry() {
+    for close in [
+        KeyCode::Char('s'),
+        KeyCode::Esc,
+        KeyCode::Left,
+        KeyCode::Char('h'),
+    ] {
+        let mut screen = Screen::new(sample::whole_mac());
+        screen.text();
+        screen.press('j');
+        let before = screen.text();
+
+        screen.press('s');
+        screen.press('j');
+        screen.press('l');
+        assert!(screen.text().contains("Summary of /"));
+        screen.press_code(close);
+
+        assert_eq!(screen.text(), before);
+    }
+
+    let mut screen = Screen::new(sample::whole_mac());
+    screen.press('s');
+    screen.press('q');
+    assert!(screen.app.should_quit());
+}
+
+/// A finished scan of the whole Mac that found `found` bytes in one file.
+fn mac(found: u64, used: u64, causes: Vec<Cause>, disks: usize) -> Scan {
+    let (scan, reporter) = Scan::channel(Path::new("/"), 0);
+    let disks = (0..disks).map(|n| {
+        let kind = EntryKind::SkippedDisk(DiskKind::External);
+        new_entry(format!("disk-{n}"), kind, 0)
+    });
+    let file = new_entry("file", EntryKind::File, found);
+    reporter.entries(EntryId::ROOT, disks.chain([file]).collect());
+    reporter.folder_done(EntryId::ROOT);
+    reporter.finish(Some(MacUsage { used, causes }));
+    scan
+}
+
+#[test]
+fn finding_more_than_macos_reports_is_explained() {
+    let causes = vec![Cause::Snapshots { count: 1 }];
+    let mut screen = Screen::new(mac(9_000_000_000, 8_000_000_000, causes, 0));
+    screen.text();
+    screen.press('s');
+
+    let text = screen.text();
+
+    assert!(text.contains("Used: 8.0 GB"), "{text}");
+    assert!(text.contains("Found: 9.0 GB"), "{text}");
+    assert!(text.contains("Unaccounted for: 0 B"), "{text}");
+    assert!(text.contains("because copied files can "), "{text}");
+    assert!(!text.contains("Likely causes"), "{text}");
+    assert!(text.contains("Not counted in this scan"), "{text}");
+    assert!(text.contains("  1 local snapshot, whose size"), "{text}");
+}
+
+#[test]
+fn unaccounted_space_without_a_known_cause_says_so() {
+    let mut screen = Screen::new(mac(1_000, 3_000, vec![], 0));
+    screen.text();
+    screen.press('s');
+
+    let text = screen.text();
+
+    assert!(text.contains("Unaccounted for: 2.0 KB"), "{text}");
+    assert!(text.contains("  None found"), "{text}");
+    assert!(!text.contains("Skipped disks"), "{text}");
+}
+
+#[test]
+fn a_long_summary_scrolls_in_any_window() {
+    let causes = (0..40)
+        .map(|n| Cause::SystemVolume {
+            name: format!("volume-{n}\u{1b}[31m"),
+            size: 1_000,
+        })
+        .collect::<Vec<_>>();
+    for (width, height) in [(60, 16), (20, 5), (60, 1), (8, 2), (1, 1)] {
+        let mut screen = Screen::sized(mac(1, 2, causes.clone(), 40), width, height);
+        screen.draw();
+        screen.press('s');
+        let first = screen.text();
+        let mut seen = first.clone();
+        for _ in 0..600 {
+            screen.press('j');
+            let text = screen.text();
+            assert!(!text.contains('\u{1b}'));
+            seen += &text;
+        }
+        let end = screen.text();
+        if width >= 20 {
+            for name in ["volume-0", "volume-39", "disk-0", "disk-39"] {
+                assert!(seen.contains(name), "no {name} at {width}x{height}");
+            }
+            assert!(end.contains("disk-39:"), "{end}");
+        }
+        // One key press is enough to turn around.
+        screen.press('k');
+        assert!(screen.text() != end || width < 20);
+        for _ in 0..600 {
+            screen.press_code(KeyCode::Up);
+        }
+        assert_eq!(screen.text(), first);
+    }
+}
+
+#[test]
+fn the_summary_of_any_scan_lists_skipped_disks_and_unreadable_folders() {
+    let (scan, reporter) = Scan::channel(Path::new("/files"), 0);
+    let entries = vec![
+        new_entry("folder", EntryKind::Folder, 0),
+        new_entry("nas", EntryKind::SkippedDisk(DiskKind::Network), 0),
+        new_entry("odd", EntryKind::SkippedDisk(DiskKind::Other), 0),
+    ];
+    let folder = reporter.entries(EntryId::ROOT, entries)[0];
+    let mut screen = Screen::sized(scan, 72, 24);
+    let text = screen.text();
+    assert!(text.contains(" nas  network disk, skipped "), "{text}");
+    screen.press('s');
+    let text = screen.text();
+    assert!(text.contains("  /files/nas: network disk"), "{text}");
+    assert!(text.contains("  /files/odd: another disk"), "{text}");
+    assert!(
+        text.contains("Scan the whole Mac with \"kspace /\""),
+        "{text}"
+    );
+    assert!(!text.contains("Full Disk Access"), "{text}");
+
+    // The open summary keeps up with the scan.
+    let inside = vec![new_entry("private", EntryKind::Folder, 0); 2];
+    for id in reporter.entries(folder, inside) {
+        reporter.folder_unreadable(id, Unreadable::PrivacyProtection);
+    }
+    reporter.folder_done(folder);
+    screen.wait_for("  2 folders that need Full Disk Access");
+    screen.wait_for("System Settings > Privacy & Security");
+    screen.wait_for("Scanning… 5 items");
+}
+
+#[test]
+fn a_whole_mac_scan_says_when_unaccounted_space_is_known() {
+    let (scan, reporter) = Scan::channel(Path::new("/"), 0);
+    let mut screen = Screen::new(scan);
+    screen.press('s');
+    assert!(screen.text().contains("known once the scan finishes"));
+
+    drop(reporter);
+    let text = screen.text();
+    assert!(text.contains("needs a scan that finished"), "{text}");
 }

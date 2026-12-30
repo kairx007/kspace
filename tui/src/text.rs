@@ -76,6 +76,50 @@ fn graphemes(text: &str) -> Vec<(&str, usize)> {
         .collect()
 }
 
+/// Breaks text between words into lines of at most `max` columns, and inside
+/// words that are longer than that. Lines keep the indent of the first.
+pub(crate) fn wrap(text: &str, max: u16) -> Vec<String> {
+    let max = usize::from(max);
+    let words = text.trim_start_matches(' ');
+    let indent = text.len() - words.len();
+    // A narrow window needs its columns for the text.
+    let indent = if indent * 8 <= max { indent } else { 0 };
+    let start = " ".repeat(indent);
+    let mut lines = vec![start.clone()];
+    let mut used = indent;
+    for (index, word) in words.split(' ').enumerate() {
+        if index > 0 && used + 1 + width(word) <= max {
+            used += 1;
+            lines.last_mut().expect("never empty").push(' ');
+        } else if index > 0 {
+            lines.push(start.clone());
+            used = indent;
+        }
+        for (symbol, width) in graphemes(word) {
+            if used + width > max && used > indent {
+                lines.push(start.clone());
+                used = indent;
+            }
+            used += width;
+            lines.last_mut().expect("never empty").push_str(symbol);
+        }
+    }
+    lines
+}
+
+/// A number with its thousands separated, and the word for what it counts.
+pub(crate) fn count(number: u64, one: &str, many: &str) -> String {
+    let digits = number.to_string();
+    let mut text = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    format!("{text} {}", if number == 1 { one } else { many })
+}
+
 /// A size in the units macOS uses, where 1 KB is 1000 bytes. Never wider than
 /// 8 columns.
 pub(crate) fn size(bytes: u64) -> String {

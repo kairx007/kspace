@@ -117,7 +117,7 @@ impl Pty {
         assert_eq!(settings(&self.device), self.settings);
         let text = self.text();
         assert!(text.starts_with(BEFORE), "{text}");
-        assert!(!text.contains("Total"), "{text}");
+        assert!(!text.contains("6.2 GB"), "{text}");
         let parser = self.screen.lock().unwrap();
         let screen = parser.screen();
         assert!(!screen.alternate_screen());
@@ -153,7 +153,7 @@ fn wait(mut child: Child) -> ExitStatus {
 fn quitting_leaves_the_terminal_as_it_was() {
     let mut pty = Pty::new();
     let child = pty.start(&mut Command::new(env!("CARGO_BIN_EXE_kspace")));
-    pty.wait_for("Total");
+    pty.wait_for("6.2 GB");
     pty.assert_taken_over();
 
     pty.press('q');
@@ -169,7 +169,7 @@ fn a_crash_leaves_the_terminal_as_it_was_and_says_what_happened() {
     let folder = tempfile::tempdir().unwrap();
     let trigger = folder.path().join("crash");
     let child = pty.start(&mut crash_example("interface", &trigger));
-    pty.wait_for("Total");
+    pty.wait_for("6.2 GB");
     pty.assert_taken_over();
 
     fs::write(&trigger, "").unwrap();
@@ -185,7 +185,7 @@ fn a_crash_in_the_background_leaves_kspace_usable() {
     let folder = tempfile::tempdir().unwrap();
     let trigger = folder.path().join("crash");
     let child = pty.start(&mut crash_example("background", &trigger));
-    pty.wait_for("Total");
+    pty.wait_for("6.2 GB");
 
     fs::write(&trigger, "").unwrap();
     // The example removes the file just before it crashes.
@@ -213,7 +213,7 @@ fn a_crash_after_one_in_the_background_reports_both() {
     let folder = tempfile::tempdir().unwrap();
     let trigger = folder.path().join("crash");
     let child = pty.start(&mut crash_example("both", &trigger));
-    pty.wait_for("Total");
+    pty.wait_for("6.2 GB");
 
     fs::write(&trigger, "").unwrap();
 
