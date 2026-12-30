@@ -12,7 +12,7 @@ use ratatui::text::{Line, Text};
 use crate::list::List;
 use crate::pace::Pace;
 use crate::page::{self, Name, Page};
-use crate::status;
+use crate::status::{self, Subject};
 use crate::text::{self, keep_end, keep_start, printable};
 
 const CATEGORY_KEYS: [&str; 5] = ["↑↓ move", "→ open", "Tab folders", "s summary", "q quit"];
@@ -28,6 +28,7 @@ const QUICK_TO_SORT: u64 = 2_000;
 /// Only shows what was found. The cursor is for moving around, and marks
 /// nothing for deletion.
 pub(crate) struct ReclaimableView {
+    subject: Subject,
     totals: BTreeMap<Category, Total>,
     /// Biggest first.
     categories: List<Category>,
@@ -65,8 +66,9 @@ enum Order {
 }
 
 impl ReclaimableView {
-    pub(crate) fn new(scan: &Scan) -> Self {
+    pub(crate) fn new(scan: &Scan, subject: Subject) -> Self {
         let mut view = Self {
+            subject,
             totals: BTreeMap::new(),
             categories: List::new(Vec::new(), None),
             opened: None,
@@ -164,6 +166,7 @@ impl ReclaimableView {
                 Order::Age => ("oldest first", "o sort: age"),
             };
             let page = Page {
+                subject: self.subject,
                 title: format!("{}, {order}", opened.category.name()),
                 cut_title: keep_start,
                 total: self.totals[&opened.category].size,
@@ -184,7 +187,11 @@ impl ReclaimableView {
         }
         let total = self.totals.values().map(|total| total.size).sum();
         let page = Page {
-            title: format!("Reclaimable in {}", printable(scanned.name)),
+            subject: self.subject,
+            title: match self.subject {
+                Subject::Scan => format!("Reclaimable in {}", printable(scanned.name)),
+                Subject::CacheCheck => "Developer caches on this Mac".into(),
+            },
             cut_title: keep_start,
             total,
             scanned,
@@ -192,12 +199,20 @@ impl ReclaimableView {
         };
         page.draw(scan, frame, |frame, area| {
             if self.categories.is_empty() {
-                let lines = text::wrap(status::nothing_reclaimable(scan), area.width);
+                let lines =
+                    text::wrap(&status::nothing_reclaimable(scan, self.subject), area.width);
                 let lines: Vec<_> = lines.into_iter().map(Line::from).collect();
                 frame.render_widget(Text::from(lines), area);
             }
             self.categories.draw(frame, area, |category, width| {
-                category_row(category, &self.totals[&category], total, scan, width)
+                category_row(
+                    category,
+                    &self.totals[&category],
+                    total,
+                    scan,
+                    self.subject,
+                    width,
+                )
             });
         });
     }
@@ -270,10 +285,11 @@ fn category_row(
     total: &Total,
     all: u64,
     scan: &Scan,
+    subject: Subject,
     width: u16,
 ) -> Line<'static> {
     // More of the category may be wherever the scan hasn't been.
-    let mark = status::mark(&scan.tree().root(), scan.state());
+    let mark = status::mark_whole(scan, subject);
     let name = Name {
         text: &printable(category.name().as_ref()),
         cut: keep_start,

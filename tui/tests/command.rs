@@ -8,11 +8,11 @@ use std::process::{Command, Stdio};
 
 /// Runs `kspace` and returns its exit code, output and errors.
 fn kspace<S: AsRef<OsStr>>(arguments: impl IntoIterator<Item = S>) -> (i32, String, String) {
-    let ended = Command::new(env!("CARGO_BIN_EXE_kspace"))
-        .args(arguments)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    run(Command::new(env!("CARGO_BIN_EXE_kspace")).args(arguments))
+}
+
+fn run(command: &mut Command) -> (i32, String, String) {
+    let ended = command.stdin(Stdio::null()).output().unwrap();
     let text = |bytes| String::from_utf8(bytes).unwrap();
     // No exit code would mean that it crashed or was stopped.
     let code = ended.status.code().unwrap();
@@ -69,6 +69,11 @@ fn wrong_arguments_are_an_error() {
     assert_fails(["--fast"], 2, "unknown option \"--fast\"");
     assert_fails(["-x"], 2, "unknown option \"-x\"");
     assert_fails(["one", "--fast"], 2, "unknown option \"--fast\"");
+    assert_fails(["dev", "extra"], 2, "\"kspace dev\" takes no folder");
+    assert_fails(["dev", "--", "extra"], 2, "\"kspace dev\" takes no folder");
+    assert_fails(["dev", "dev"], 2, "\"kspace dev\" takes no folder");
+    assert_fails(["dev", "--fast"], 2, "unknown option \"--fast\"");
+    assert_fails(["one", "dev"], 2, "only one folder");
 }
 
 #[test]
@@ -77,11 +82,37 @@ fn help_and_version_are_printed() {
         let (code, output, errors) = kspace([option]);
         assert_eq!((code, errors.as_str()), (0, ""));
         assert!(output.contains("kspace [folder]"), "{output}");
+        assert!(output.contains("\n  kspace dev "), "{output}");
+        assert!(output.contains("a folder named dev"), "{output}");
+        assert!(output.contains("kspace ./dev"), "{output}");
     }
+    assert!(kspace(["dev", "--help"]).1.contains("kspace dev"));
     for option in ["--version", "-V"] {
         let (code, output, errors) = kspace([option]);
         assert_eq!((code, errors.as_str()), (0, ""));
         assert_eq!(output, concat!("kspace ", env!("CARGO_PKG_VERSION"), "\n"));
+    }
+}
+
+#[test]
+fn dev_means_a_folder_only_when_written_as_one() {
+    // There is no such folder here, so only a Cache Check gets any further.
+    let empty = tempfile::tempdir().unwrap();
+    let kspace = |arguments: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kspace"));
+        // Keeps the Cache Check away from the home folder of whoever runs this.
+        command.env_clear().env("HOME", empty.path());
+        run(command.current_dir(empty.path()).args(arguments))
+    };
+    for arguments in [&["./dev"][..], &["--", "dev"], &["dev/"]] {
+        let (code, _, errors) = kspace(arguments);
+        assert_eq!(code, 1);
+        assert!(errors.contains("\" doesn't exist"), "{errors}");
+    }
+    for arguments in [&["dev"][..], &["dev", "--"]] {
+        let (code, _, errors) = kspace(arguments);
+        assert_eq!(code, 1);
+        assert!(errors.contains("needs a terminal"), "{errors}");
     }
 }
 

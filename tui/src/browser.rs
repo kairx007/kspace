@@ -10,7 +10,7 @@ use ratatui::text::{Line, Text};
 use crate::list::List;
 use crate::pace::Pace;
 use crate::page::{self, Name, Page};
-use crate::status;
+use crate::status::{self, Subject};
 use crate::text::{self, keep_end, keep_start, printable};
 
 const KEYS: [&str; 6] = [
@@ -29,6 +29,7 @@ const NAME_MIN_WIDTH: u16 = 10;
 const QUICK_TO_SORT: usize = 10_000;
 
 pub(crate) struct Browser {
+    subject: Subject,
     folder: EntryId,
     /// What is directly inside `folder`, biggest first.
     list: List<EntryId>,
@@ -38,8 +39,9 @@ pub(crate) struct Browser {
 }
 
 impl Browser {
-    pub(crate) fn new(tree: &Tree) -> Self {
+    pub(crate) fn new(tree: &Tree, subject: Subject) -> Self {
         Self {
+            subject,
             folder: EntryId::ROOT,
             list: List::new(sorted(tree, EntryId::ROOT), None),
             finished: tree.root().finished,
@@ -90,8 +92,14 @@ impl Browser {
 
     pub(crate) fn draw(&mut self, scan: &Scan, frame: &mut Frame) {
         let folder = scan.tree().entry(self.folder);
+        let title = if self.lists_locations() {
+            "Folders checked for developer caches".into()
+        } else {
+            printable(scan.tree().path(self.folder).as_os_str())
+        };
         let page = Page {
-            title: printable(scan.tree().path(self.folder).as_os_str()),
+            subject: self.subject,
+            title,
             cut_title: keep_end,
             total: folder.size,
             scanned: folder,
@@ -107,7 +115,7 @@ impl Browser {
         // A folder can also be blocked after some of its entries were read.
         let blocked = folder.unreadable == Some(Unreadable::PrivacyProtection);
         if self.list.is_empty() || blocked {
-            let message = status::nothing_to_list(&folder, scan.state());
+            let message = status::nothing_to_list(&folder, scan.state(), self.subject);
             let lines = message.iter().flat_map(|line| text::wrap(line, area.width));
             let lines: Vec<_> = lines.map(Line::from).collect();
             if self.list.is_empty() {
@@ -117,9 +125,21 @@ impl Browser {
             // The entries matter more when there isn't room for both.
             area = page::draw_below(lines, frame, area);
         }
+        // The end of a full path says more than its start.
+        let cut = if self.lists_locations() {
+            keep_end
+        } else {
+            keep_start
+        };
         self.list.draw(frame, area, |id, width| {
-            row(&tree.entry(id), folder.size, scan.state(), width)
+            row(&tree.entry(id), folder.size, scan.state(), cut, width)
         });
+    }
+
+    /// Whether this is the top of a Cache Check. It isn't a real folder, and
+    /// lists places far apart by their full paths.
+    fn lists_locations(&self) -> bool {
+        self.subject == Subject::CacheCheck && self.folder == EntryId::ROOT
     }
 
     fn go_to(&mut self, tree: &Tree, folder: EntryId, cursor: Option<EntryId>) {
@@ -145,11 +165,17 @@ fn sorted(tree: &Tree, folder: EntryId) -> Vec<EntryId> {
 }
 
 /// One entry as a line, with its first column free.
-fn row(entry: &Entry, total: u64, state: ScanState, width: u16) -> Line<'static> {
+fn row(
+    entry: &Entry,
+    total: u64,
+    state: ScanState,
+    cut: fn(&str, u16) -> String,
+    width: u16,
+) -> Line<'static> {
     let start = page::size_and_bar(status::mark(entry, state), entry.size, total, width);
     let name = Name {
         text: &printable(entry.name),
-        cut: keep_start,
+        cut,
         is_folder: entry.kind == EntryKind::Folder,
         note: &status::note(entry, state),
         min_width: Some(NAME_MIN_WIDTH),

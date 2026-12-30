@@ -1646,3 +1646,189 @@ fn a_scrolled_list_stays_where_it_is_when_switching_and_when_results_arrive() {
     assert_eq!(listed(&mut screen, ITEM_PATH), before);
     assert!(screen.selected().ends_with("  item-17"));
 }
+
+/// What `kspace dev` shows, with ages relative to the time in the sample data.
+fn cache_check(scan: Scan, width: u16, height: u16) -> Screen {
+    Screen {
+        app: App::cache_check(scan).with_clock(sample::now),
+        ..Screen::sized(sample::folder(), width, height)
+    }
+}
+
+/// A running Cache Check that found npm's cache and, in a general cache
+/// folder, that of an app. Also returns the two locations.
+fn two_locations() -> (Scan, Reporter, Vec<EntryId>) {
+    let (scan, reporter) = Scan::channel(Path::new("/"), 0);
+    reporter.protected(EntryId::ROOT, Protection::Itself);
+    let locations = vec![
+        new_entry("/Users/sam/.npm/_cacache", EntryKind::Folder, 3_000_000),
+        new_entry("/Users/sam/Library/Caches", EntryKind::Folder, 0),
+    ];
+    let locations = reporter.entries(EntryId::ROOT, locations);
+    reporter.folder_done(EntryId::ROOT);
+    let npm = Detection::safe(Category::new("npm cache"), Evidence::new("index-v5"));
+    reporter.detected(locations[0], npm);
+    let app = vec![new_entry("Arc", EntryKind::File, 1_000_000)];
+    let app = reporter.entries(locations[1], app)[0];
+    let detection = Detection::careful(Category::new("App caches"), None);
+    reporter.detected(app, detection);
+    (scan, reporter, locations)
+}
+
+#[test]
+fn a_cache_check_opens_straight_into_its_results() {
+    let (scan, reporter, locations) = two_locations();
+    for location in locations {
+        reporter.folder_done(location);
+    }
+    reporter.finish(None);
+    let mut screen = cache_check(scan, 80, 9);
+
+    screen.assert_rows(&[
+        "Developer caches on this Mac                                                    ",
+        ">   3.0 MB ███████▌   npm cache  1 item                                         ",
+        "    1.0 MB ██▌        App caches  1 item                                        ",
+        "                                                                                ",
+        "                                                                                ",
+        "                                                                                ",
+        "                                                                                ",
+        "Cache Check finished: 3 items, 4.0 MB found                                     ",
+        "Total 4.0 MB                     ↑↓ move  → open  Tab folders  s summary  q quit",
+    ]);
+
+    screen.press('j');
+    screen.press('l');
+    let paths = ["/Users/sam/Library/Caches/Arc"];
+    assert_eq!(listed(&mut screen, ITEM_PATH), paths);
+}
+
+#[test]
+fn a_running_cache_check_shows_results_and_never_looks_complete() {
+    let (scan, reporter) = Scan::channel(Path::new("/"), 0);
+    let mut screen = cache_check(scan, 80, 10);
+    let text = screen.text();
+    assert!(text.contains("No developer caches found yet "), "{text}");
+    assert!(
+        text.contains("\"Checking… 0 items, 0 B found so far "),
+        "{text}"
+    );
+    assert!(text.contains("\"0 B so far "), "{text}");
+    drop(reporter);
+    let text = screen.text();
+    let message = "No developer caches found, but the Cache Check is incomplete ";
+    assert!(text.contains(message), "{text}");
+    assert!(
+        text.contains("\"Cache Check incomplete (failed): "),
+        "{text}"
+    );
+    assert!(text.contains("\"At least 0 B "), "{text}");
+
+    let (scan, reporter, _) = two_locations();
+    let mut screen = cache_check(scan, 80, 10);
+    let text = screen.text();
+    assert!(text.contains(">…  3.0 MB"), "{text}");
+    assert!(text.contains("\"4.0 MB so far "), "{text}");
+    drop(reporter);
+    let text = screen.text();
+    assert!(text.contains(">!  3.0 MB"), "{text}");
+    assert!(text.contains("\"At least 4.0 MB "), "{text}");
+}
+
+#[test]
+fn a_cache_check_that_finds_nothing_says_whether_it_saw_everything() {
+    let check = |entry: Option<NewEntry>| {
+        let (scan, reporter) = Scan::channel(Path::new("/"), 0);
+        for id in reporter.entries(EntryId::ROOT, entry.iter().cloned().collect()) {
+            if entry.as_ref().unwrap().kind == EntryKind::Folder {
+                reporter.folder_unreadable(id, Unreadable::Permission);
+            }
+        }
+        reporter.folder_done(EntryId::ROOT);
+        reporter.finish(None);
+        cache_check(scan, 80, 10)
+    };
+    let mut screen = check(None);
+    let text = screen.text();
+    assert!(text.contains("\"No developer caches found   "), "{text}");
+    screen.press_code(TAB);
+    let text = screen.text();
+    assert!(text.contains("\"No known cache folders exist "), "{text}");
+
+    let text = check(Some(new_entry("/no", EntryKind::Folder, 0))).text();
+    let message = "No developer caches found, but some folders couldn't be read ";
+    assert!(text.contains(message), "{text}");
+
+    // Whether there is a cache on it can't be told.
+    let share = EntryKind::SkippedDisk(DiskKind::Network);
+    let text = check(Some(new_entry("/Volumes/nas", share, 0))).text();
+    let message = "No developer caches found, but a skipped disk may hold some ";
+    assert!(text.contains(message), "{text}");
+    let message = "Cache Check finished, 1 disk skipped: 1 item, 0 B found ";
+    assert!(text.contains(message), "{text}");
+    assert!(text.contains("\"At least 0 B "), "{text}");
+}
+
+#[test]
+fn a_skipped_disk_makes_the_totals_of_a_cache_check_too_low() {
+    let (scan, reporter) = Scan::channel(Path::new("/"), 0);
+    report_items(&reporter, &[("/opt/cache", 5, None)]);
+    let share = EntryKind::SkippedDisk(DiskKind::Network);
+    reporter.entries(EntryId::ROOT, vec![new_entry("/Volumes/nas", share, 0)]);
+    reporter.folder_done(EntryId::ROOT);
+    reporter.finish(None);
+    let mut screen = cache_check(scan, 80, 10);
+    let text = screen.text();
+    assert!(text.contains(">!     5 B"), "{text}");
+    assert!(text.contains("\"At least 5 B "), "{text}");
+    screen.press('l');
+    assert!(screen.text().contains("\"At least 5 B "));
+    screen.press_code(TAB);
+    assert!(screen.text().contains("\"At least 5 B "));
+    screen.press('s');
+    assert!(screen.text().contains("\"Found: at least 5 B "));
+}
+
+#[test]
+fn tab_in_a_cache_check_browses_the_folders_it_looked_at() {
+    let (scan, _reporter, _) = two_locations();
+    let mut screen = cache_check(scan, 80, 10);
+    screen.press_code(TAB);
+
+    let text = screen.text();
+    assert!(
+        text.contains("\"Folders checked for developer caches "),
+        "{text}"
+    );
+    screen.assert_names(&["/Users/sam/.npm/_cacache/", "/Users/sam/Library/Caches/"]);
+    screen.press('j');
+    screen.press('l');
+    let text = screen.text();
+    assert!(text.contains("\"/Users/sam/Library/Caches "), "{text}");
+    screen.assert_selected("Arc");
+    screen.press('h');
+    screen.assert_selected("/Users/sam/Library/Caches/");
+    screen.press_code(TAB);
+    assert!(screen.text().contains("Developer caches on this Mac"));
+
+    // The end of a full path says more than its start.
+    let (scan, _reporter, _) = two_locations();
+    let mut screen = cache_check(scan, 40, 10);
+    screen.press_code(TAB);
+    assert!(screen.selected().contains("…"));
+    assert!(screen.selected().contains("/_cacache/"));
+}
+
+#[test]
+fn the_summary_of_a_cache_check_is_not_about_the_whole_mac() {
+    let (scan, _reporter, _) = two_locations();
+    let mut screen = cache_check(scan, 80, 12);
+    screen.draw();
+    screen.press('s');
+    let text = screen.text();
+    assert!(text.contains("\"Summary of the Cache Check "), "{text}");
+    assert!(text.contains("Checking… 3 items"), "{text}");
+    assert!(
+        text.contains("Scan the whole Mac with \"kspace /\""),
+        "{text}"
+    );
+}

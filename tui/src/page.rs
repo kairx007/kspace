@@ -8,7 +8,7 @@ use ratatui::style::Stylize;
 use ratatui::text::{Line, Text};
 
 use crate::footer;
-use crate::status;
+use crate::status::{self, Subject};
 use crate::text::{self, keep_start};
 
 /// Narrower windows leave out the size, to keep room for the name.
@@ -23,6 +23,7 @@ const PROGRESS_MIN_HEIGHT: u16 = 4;
 const LIST_MIN_HEIGHT: u16 = 4;
 
 pub(crate) struct Page<'a> {
+    pub(crate) subject: Subject,
     pub(crate) title: String,
     /// Which part of the title to keep when it doesn't fit.
     pub(crate) cut_title: fn(&str, u16) -> String,
@@ -40,7 +41,7 @@ impl Page<'_> {
         if area.is_empty() {
             return;
         }
-        let total = |max| status::total(self.total, &self.scanned, scan.state(), max);
+        let total = |max| status::total(self.total, &self.scanned, scan, self.subject, max);
         if area.height == 1 {
             // Where both don't fit, the total matters more.
             let total = total((area.width / 3).max(TOTAL_MIN_WIDTH).min(area.width));
@@ -68,7 +69,7 @@ impl Page<'_> {
         if !middle.is_empty() {
             list(frame, middle);
         }
-        let line = keep_start(&status::scan(scan), progress.width);
+        let line = keep_start(&status::scan(scan, self.subject), progress.width);
         frame.render_widget(Line::from(line), progress);
         footer::draw(&total(bottom.width), self.keys, frame, bottom);
     }
