@@ -3,7 +3,9 @@
 
 mod browser;
 mod footer;
+mod list;
 mod pace;
+mod page;
 mod status;
 mod summary;
 mod text;
@@ -74,8 +76,8 @@ impl App {
         } else {
             let tree = self.scan.tree();
             match key.code {
-                Down | Char('j') => self.browser.select_next(),
-                Up | Char('k') => self.browser.select_previous(),
+                Down | Char('j') => self.browser.move_down(),
+                Up | Char('k') => self.browser.move_up(),
                 Right | Enter | Char('l') => self.browser.open(tree),
                 Left | Char('h') => self.browser.go_up(tree),
                 Char('s') => self.summary = Some(Summary::new(&self.scan)),
