@@ -161,8 +161,14 @@ impl Tree {
         self.nodes.len()
     }
 
-    /// Adds entries to a folder, numbering them in order from the current length.
-    pub(crate) fn add(&mut self, folder: EntryId, entries: &[NewEntry]) {
+    /// Adds entries to a folder and returns their ids, which follow on from
+    /// the last one given out.
+    pub(crate) fn add(
+        &mut self,
+        folder: EntryId,
+        entries: &[NewEntry],
+    ) -> impl Iterator<Item = EntryId> + use<> {
+        let first = self.nodes.len() as u32;
         debug_assert!(
             self.nodes[folder.index()].unfinished > 0,
             "entries reported inside a finished folder"
@@ -183,6 +189,7 @@ impl Tree {
             self.nodes[id.index()].size += size;
             next = self.parent(id);
         }
+        (first..).map(EntryId)
     }
 
     pub(crate) fn mark_unreadable(&mut self, folder: EntryId, reason: Unreadable) {

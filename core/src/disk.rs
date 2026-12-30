@@ -87,17 +87,14 @@ fn walk_folder(
     reporter: &Reporter,
 ) -> io::Result<()> {
     let mut entries = Vec::new();
-    // What was read before a failure is still worth reporting.
+    // Whatever can be read is still worth reporting after a failure.
     let mut result = Ok(());
     for item in fs::read_dir(path)? {
         match item.and_then(|item| new_entry(&item)) {
             Ok(entry) => entries.push(entry),
             // Deleted since it was listed.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                result = Err(error);
-                break;
-            }
+            Err(error) => result = Err(error),
         }
     }
     let inside: Vec<_> = entries
