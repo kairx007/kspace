@@ -1,0 +1,12 @@
+[package]
+name = "kspace-core"
+description = "Finds where the disk space on a Mac went"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
