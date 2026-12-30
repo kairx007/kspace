@@ -2,8 +2,8 @@
 
 ### Branches
 
-- Name branches `<type>/<issue>-<short-slug>`, in lowercase with hyphens: `feat/10-folder-scan`, `fix/42-hardlink-count`.
-- Without an issue, leave the number out: `docs/readme-install`.
+- Name branches `<type>/<short-description>`, in lowercase with hyphens: `feat/folder-scan`, `fix/hard-link-count`.
+- Never put issue numbers in branch names or commit messages.
 - Start from an up-to-date `main`. One branch and one PR per issue, with `Closes #<issue>` in the PR description.
 - Push every branch to GitHub.
 
