@@ -7,6 +7,15 @@
 //! check again. All it takes from the first is what the user has seen.
 
 mod background;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the kspace command can't delete yet")
+)]
+mod engine;
+mod in_use;
+mod recheck;
+mod removal;
+mod repos;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -32,7 +41,7 @@ pub trait Deleter {
 /// Deletes from the disk of this Mac. Tests must never use it, so it has to be
 /// asked for by name: nothing falls back to it.
 ///
-/// Deleting isn't built yet, so for now it refuses everything.
+/// It isn't connected to what deletes yet, so for now it refuses everything.
 #[derive(Debug)]
 pub struct RealDeleter(());
 
@@ -389,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_deleted_until_deleting_is_built() {
+    fn nothing_is_deleted_until_deleting_is_connected() {
         let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join("file"), "").unwrap();
         let mut scan = scan(temp.path()).unwrap();

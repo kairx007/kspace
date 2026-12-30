@@ -118,6 +118,10 @@ impl Levels {
         }
     }
 
+    pub(crate) fn any_protected(&self) -> Option<EntryId> {
+        self.protected.keys().next().copied()
+    }
+
     fn is_protected(&self, tree: &Tree, id: EntryId) -> bool {
         self.protected.contains_key(&id)
             || tree
