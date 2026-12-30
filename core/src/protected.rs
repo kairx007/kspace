@@ -481,6 +481,30 @@ mod tests {
     }
 
     #[test]
+    fn a_project_around_installed_software_does_not_make_it_safe() {
+        let pretend = sams_mac();
+        pretend.touch("Users/sam/setup.py");
+        let folders = [
+            ("Applications/Tool.app/Contents", Level::Careful),
+            ("Library/Application Support/Tool", Level::Careful),
+            (".tool", Level::Careful),
+            ("Documents/scripts", Level::Safe),
+        ];
+        for (folder, _) in folders {
+            pretend.touch(&format!("Users/sam/{folder}/a.py"));
+            let compiled = "__pycache__/a.cpython-312.pyc";
+            pretend.touch(&format!("Users/sam/{folder}/{compiled}"));
+        }
+
+        let scan = scan(pretend, "");
+
+        for (folder, expected) in folders {
+            let path = format!("Users/sam/{folder}/__pycache__");
+            assert_eq!(level(&scan, &path), expected, "{folder}");
+        }
+    }
+
+    #[test]
     fn items_in_system_files_are_not_listed() {
         for folder in ["", "usr/lib", "usr/lib/node_modules"] {
             let pretend = sams_mac();
