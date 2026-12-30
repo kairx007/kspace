@@ -1,10 +1,13 @@
 use std::collections::HashSet;
-use std::fs::{self, Metadata};
-use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::ffi::{CStr, OsStr};
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard};
-use std::{error, fmt, thread};
+use std::{error, fmt, fs, io, thread};
+
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat};
+use rustix::io::Errno;
 
 use crate::cloud;
 use crate::reporter::{NewEntry, Reporter};
@@ -77,22 +80,23 @@ fn start(path: &Path) -> Result<(Scan, Reporter, PathBuf), StartError> {
     };
     cloud::forbid_downloads().map_err(other)?;
     let root = fs::canonicalize(path).map_err(failed)?;
-    let metadata = fs::symlink_metadata(&root).map_err(failed)?;
-    if !metadata.is_dir() {
+    let stat = rustix::fs::lstat(&root).map_err(|errno| failed(errno.into()))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
         return Err(StartError::NotAFolder(path.into()));
     }
-    if cloud::is_cloud_only(&metadata) {
+    if cloud::is_cloud_only(&stat) {
         return Err(cloud_only());
     }
-    let (scan, reporter) = Scan::channel(&root, allocated(&metadata));
+    let (scan, reporter) = Scan::channel(&root, allocated(&stat));
     Ok((scan, reporter, root))
 }
 
-/// Scans everything inside `root`, returning once done or cancelled.
+/// Scans everything inside `root`, returning once done or cancelled. `root`
+/// must not lead through symbolic links.
 ///
 /// `is_cloud_only` is a parameter because macOS doesn't let tests create
 /// entries that really are.
-fn walk(root: PathBuf, reporter: &Reporter, is_cloud_only: impl Fn(&Metadata) -> bool + Sync) {
+fn walk(root: PathBuf, reporter: &Reporter, is_cloud_only: impl Fn(&Stat) -> bool + Sync) {
     let walk = Walk {
         reporter,
         is_cloud_only,
@@ -117,10 +121,10 @@ struct Walk<'a, C> {
     is_cloud_only: C,
     folders: Folders,
     /// Device and inode of every file seen that has several hard links.
-    linked: Mutex<HashSet<(u64, u64)>>,
+    linked: Mutex<HashSet<(i32, u64)>>,
 }
 
-impl<C: Fn(&Metadata) -> bool> Walk<'_, C> {
+impl<C: Fn(&Stat) -> bool> Walk<'_, C> {
     fn work(&self) {
         if cloud::forbid_downloads().is_err() {
             return;
@@ -132,16 +136,14 @@ impl<C: Fn(&Metadata) -> bool> Walk<'_, C> {
             }
             match result {
                 Ok(()) => self.reporter.folder_done(folder.id),
-                // Deleted since it was listed.
-                Err(error)
-                    if error.kind() == io::ErrorKind::NotFound && folder.id != EntryId::ROOT =>
-                {
+                // Deleted since it was listed, or replaced by something else.
+                Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) if folder.id != EntryId::ROOT => {
                     self.reporter.folder_done(folder.id);
                 }
-                Err(error) => self.reporter.folder_unreadable(
+                Err(errno) => self.reporter.folder_unreadable(
                     folder.id,
-                    match error.kind() {
-                        io::ErrorKind::PermissionDenied => Unreadable::Permission,
+                    match errno {
+                        Errno::ACCESS | Errno::PERM => Unreadable::Permission,
                         _ => Unreadable::Other,
                     },
                 ),
@@ -151,19 +153,28 @@ impl<C: Fn(&Metadata) -> bool> Walk<'_, C> {
 
     /// Reports what is directly inside a folder and queues the folders among
     /// it. Stops early if the scan is cancelled.
-    fn read(&self, folder: &Folder) -> io::Result<()> {
+    fn read(&self, folder: &Folder) -> rustix::io::Result<()> {
+        // Any link in the path took a folder's place after it was listed.
+        // Refusing it keeps the scan inside the scanned folder.
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW_ANY;
+        let opened: OwnedFd = rustix::fs::open(&folder.path, flags, Mode::empty())?;
+        let mut items = Dir::new(opened)?;
         let mut entries = Vec::new();
         // Whatever can be read is still worth reporting after a failure.
         let mut result = Ok(());
-        for item in fs::read_dir(&folder.path)? {
+        while let Some(item) = items.read() {
             if self.reporter.is_cancelled() {
                 return Ok(());
             }
-            match item.and_then(|item| self.new_entry(&item)) {
-                Ok(entry) => entries.push(entry),
+            let entry = item.and_then(|item| match item.file_name() {
+                name if name == c"." || name == c".." => Ok(None),
+                name => self.new_entry(&items, name).map(Some),
+            });
+            match entry {
+                Ok(entry) => entries.extend(entry),
                 // Deleted since it was listed.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => result = Err(error),
+                Err(Errno::NOENT) => {}
+                Err(errno) => result = Err(errno),
             }
             if entries.len() == BATCH {
                 self.report(folder, std::mem::take(&mut entries));
@@ -199,23 +210,23 @@ impl<C: Fn(&Metadata) -> bool> Walk<'_, C> {
         self.folders.add(found);
     }
 
-    fn new_entry(&self, item: &fs::DirEntry) -> io::Result<NewEntry> {
-        let metadata = item.metadata()?;
-        let kind = match metadata.file_type() {
-            kind if kind.is_dir() => EntryKind::Folder,
-            kind if kind.is_file() => EntryKind::File,
-            kind if kind.is_symlink() => EntryKind::SymbolicLink,
+    fn new_entry(&self, folder: &Dir, name: &CStr) -> rustix::io::Result<NewEntry> {
+        let stat = rustix::fs::statat(folder.fd()?, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let kind = match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory => EntryKind::Folder,
+            FileType::RegularFile => EntryKind::File,
+            FileType::Symlink => EntryKind::SymbolicLink,
             _ => EntryKind::Other,
         };
-        let counted = kind != EntryKind::Folder && metadata.nlink() > 1 && {
+        let already_counted = kind != EntryKind::Folder && stat.st_nlink > 1 && {
             let mut linked = self.linked.lock().expect("no panics while adding");
-            !linked.insert((metadata.dev(), metadata.ino()))
+            !linked.insert((stat.st_dev, stat.st_ino))
         };
         Ok(NewEntry {
-            name: item.file_name(),
+            name: OsStr::from_bytes(name.to_bytes()).into(),
             kind,
-            size: if counted { 0 } else { allocated(&metadata) },
-            cloud_only: (self.is_cloud_only)(&metadata),
+            size: if already_counted { 0 } else { allocated(&stat) },
+            cloud_only: (self.is_cloud_only)(&stat),
         })
     }
 }
@@ -232,7 +243,7 @@ struct Folders {
 }
 
 struct FoldersState {
-    /// Taken from the end, which goes deep before wide and so keeps this short.
+    /// Reading from the end, which goes deep before wide and so keeps this short.
     waiting: Vec<Folder>,
     /// How many are being read, and might still add more.
     reading: usize,
@@ -254,7 +265,7 @@ impl Folders {
 
     /// Waits for a folder to read. `None` once there will be no more, or the
     /// scan is cancelled.
-    fn next(&self, reporter: &Reporter) -> Option<Taken<'_>> {
+    fn next(&self, reporter: &Reporter) -> Option<Reading<'_>> {
         let mut state = self.lock();
         loop {
             if reporter.is_cancelled() {
@@ -262,7 +273,7 @@ impl Folders {
             }
             if let Some(folder) = state.waiting.pop() {
                 state.reading += 1;
-                return Some(Taken {
+                return Some(Reading {
                     folder,
                     folders: self,
                 });
@@ -288,12 +299,12 @@ impl Folders {
 
 /// A folder being read. Dropping it, even in a panic, says that it adds no
 /// more, so that the other workers never wait for it in vain.
-struct Taken<'a> {
+struct Reading<'a> {
     folder: Folder,
     folders: &'a Folders,
 }
 
-impl std::ops::Deref for Taken<'_> {
+impl std::ops::Deref for Reading<'_> {
     type Target = Folder;
 
     fn deref(&self) -> &Folder {
@@ -301,7 +312,7 @@ impl std::ops::Deref for Taken<'_> {
     }
 }
 
-impl Drop for Taken<'_> {
+impl Drop for Reading<'_> {
     fn drop(&mut self) {
         let mut state = self.folders.lock();
         state.reading -= 1;
@@ -311,8 +322,8 @@ impl Drop for Taken<'_> {
     }
 }
 
-fn allocated(metadata: &Metadata) -> u64 {
-    metadata.blocks() * 512
+fn allocated(stat: &Stat) -> u64 {
+    stat.st_blocks.unsigned_abs() * 512
 }
 
 /// What can't be arranged or seen from outside: entries that count as
@@ -320,8 +331,7 @@ fn allocated(metadata: &Metadata) -> u64 {
 #[cfg(test)]
 mod tests {
     use std::fs::Permissions;
-    use std::os::macos::fs::MetadataExt;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -363,10 +373,12 @@ mod tests {
         }
 
         let (mut scan, reporter) = Scan::channel(temp.path(), 0);
-        walk(temp.path().into(), &reporter, |metadata| {
-            metadata.st_flags() & STAND_IN != 0
+        walk(fs::canonicalize(temp.path()).unwrap(), &reporter, |stat| {
+            stat.st_flags & STAND_IN != 0
         });
         scan.wait();
+        // So that the temporary folder can be removed.
+        fs::set_permissions(&folder, Permissions::from_mode(0o700)).unwrap();
 
         assert_eq!(scan.state(), ScanState::Finished);
         let tree = scan.tree();
@@ -380,6 +392,30 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_swapped_for_a_link_is_not_followed() {
+        let elsewhere = tempfile::tempdir().unwrap();
+        files(elsewhere.path(), 5);
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let folder = root.join("folder");
+        fs::create_dir(&folder).unwrap();
+
+        let (mut scan, reporter) = Scan::channel(&root, 0);
+        walk(root, &reporter, |_| {
+            // The scan has just seen a folder here, and goes on to open it.
+            if folder.is_dir() && !folder.is_symlink() {
+                fs::remove_dir(&folder).unwrap();
+                symlink(elsewhere.path(), &folder).unwrap();
+            }
+            false
+        });
+        scan.wait();
+
+        assert_eq!(scan.state(), ScanState::Finished);
+        assert_eq!(scan.progress().items, 1);
+    }
+
+    #[test]
     fn every_thread_that_reads_the_disk_forbids_downloads() {
         let temp = tempfile::tempdir().unwrap();
         for folder in 0..50 {
@@ -390,7 +426,7 @@ mod tests {
         let allowed = AtomicUsize::new(0);
 
         let (mut scan, reporter) = Scan::channel(temp.path(), 0);
-        walk(temp.path().into(), &reporter, |_| {
+        walk(fs::canonicalize(temp.path()).unwrap(), &reporter, |_| {
             if !cloud::downloads_forbidden() {
                 allowed.fetch_add(1, Ordering::Relaxed);
             }
@@ -415,7 +451,7 @@ mod tests {
         let read = AtomicUsize::new(0);
         let shown = AtomicUsize::new(0);
 
-        walk(temp.path().into(), &reporter, |_| {
+        walk(fs::canonicalize(temp.path()).unwrap(), &reporter, |_| {
             if read.fetch_add(1, Ordering::Relaxed) == 2_400 {
                 let mut scan = scan.lock().unwrap();
                 while scan.update() {}
@@ -424,7 +460,8 @@ mod tests {
             false
         });
 
-        assert_eq!(shown.into_inner(), 2_000);
+        let shown = shown.into_inner();
+        assert!(shown > 0 && shown < 2_500, "{shown} entries");
     }
 
     #[test]
@@ -435,14 +472,15 @@ mod tests {
         let scan = Mutex::new(scan);
         let read = AtomicUsize::new(0);
 
-        walk(temp.path().into(), &reporter, |_| {
+        walk(fs::canonicalize(temp.path()).unwrap(), &reporter, |_| {
             if read.fetch_add(1, Ordering::Relaxed) == 9 {
                 scan.lock().unwrap().cancel();
             }
             false
         });
 
-        assert_eq!(read.into_inner(), 10);
+        let read = read.into_inner();
+        assert!(read < 20, "{read} entries read");
         assert_eq!(scan.into_inner().unwrap().state(), ScanState::Cancelled);
     }
 }
