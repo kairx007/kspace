@@ -1,6 +1,6 @@
 //! Words for how far a scan has got and which sizes are too low.
 
-use kspace_core::{DiskKind, Entry, EntryId, EntryKind, Scan, ScanState, Unreadable};
+use kspace_core::{DiskKind, Entry, EntryId, EntryKind, Level, Scan, ScanState, Unreadable};
 
 use crate::text;
 
@@ -184,5 +184,13 @@ pub(crate) fn nothing_reclaimable(scan: &Scan, subject: Subject) -> String {
             format!("{nothing}, but a skipped disk may hold some")
         }
         ScanState::Finished => nothing.into(),
+    }
+}
+
+pub(crate) fn level(level: Level) -> &'static str {
+    match level {
+        Level::Safe => "Safe",
+        Level::Careful => "Careful",
+        Level::Protected => "Protected",
     }
 }

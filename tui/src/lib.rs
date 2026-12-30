@@ -6,21 +6,27 @@ mod footer;
 mod list;
 mod pace;
 mod page;
+mod panel;
 mod reclaimable;
 mod status;
 mod summary;
 mod text;
 
+use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
-use std::{io, panic, thread};
+use std::time::{Duration, Instant, SystemTime};
+use std::{panic, thread};
 
 use kspace_core::{Deleter, Scan};
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+};
+use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::is_raw_mode_enabled;
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::browser::Browser;
+use crate::panel::{Next, Panel};
 use crate::reclaimable::ReclaimableView;
 use crate::status::Subject;
 use crate::summary::Summary;
@@ -37,16 +43,19 @@ enum View {
 
 pub struct App {
     scan: Scan,
-    #[expect(dead_code, reason = "nothing in the interface deletes yet")]
     deleter: Box<dyn Deleter>,
     subject: Subject,
     /// Tells the time that ages are relative to.
     clock: fn() -> SystemTime,
+    /// Tells how much time is between keys.
+    timer: fn() -> Instant,
     view: View,
     browser: Browser,
     reclaimable: ReclaimableView,
     /// Shown instead of the view while it is open.
     summary: Option<Summary>,
+    /// Shown instead of anything else while it is open.
+    panel: Option<Panel>,
     /// Whether any key was pressed. Until then nobody is browsing, so the
     /// summary can open by itself.
     key_pressed: bool,
@@ -80,9 +89,11 @@ impl App {
             view,
             subject,
             clock: SystemTime::now,
+            timer: Instant::now,
             scan,
             deleter,
             summary: None,
+            panel: None,
             key_pressed: false,
             should_quit: false,
         }
@@ -91,6 +102,12 @@ impl App {
     /// Makes ages relative to another time than that of the system clock.
     pub fn with_clock(self, clock: fn() -> SystemTime) -> Self {
         Self { clock, ..self }
+    }
+
+    /// Uses another timer to tell keys pressed on purpose from those that were
+    /// held down, pasted, or pressed before there was anything to answer.
+    pub fn with_timer(self, timer: fn() -> Instant) -> Self {
+        Self { timer, ..self }
     }
 
     /// Takes in new results and tells whether there were any.
@@ -107,13 +124,24 @@ impl App {
             // Nothing changes after a scan has finished, so this happens once.
             self.summary = Some(Summary::new(&self.scan, self.subject));
         }
-        changed
+        let Some(panel) = &mut self.panel else {
+            return changed;
+        };
+        let panel_changed = panel.update(&self.scan, &*self.deleter);
+        self.should_quit |= panel.can_quit();
+        changed || panel_changed
     }
 
     pub fn press(&mut self, key: KeyEvent) {
         use KeyCode::{Char, Down, Enter, Esc, Left, Right, Tab, Up};
         self.key_pressed = true;
-        if key.code == Char('q') {
+        if let Some(panel) = &mut self.panel {
+            match panel.press(key, &*self.deleter, (self.timer)()) {
+                Next::Stay => {}
+                Next::Close => self.panel = None,
+                Next::Quit => self.should_quit = true,
+            }
+        } else if key.code == Char('q') {
             self.should_quit = true;
         } else if key.code == Tab {
             self.switch_view();
@@ -126,6 +154,10 @@ impl App {
             }
         } else if key.code == Char('s') {
             self.summary = Some(Summary::new(&self.scan, self.subject));
+        } else if key.code == Char('d') {
+            if panel::is_plain(key) {
+                self.open_panel(key.code);
+            }
         } else {
             let scan = &self.scan;
             match (key.code, self.view) {
@@ -141,6 +173,24 @@ impl App {
                 _ => {}
             }
         }
+    }
+
+    /// Takes in pasted text, which never acts like pressed keys.
+    pub fn paste(&mut self) {
+        if let Some(panel) = &mut self.panel {
+            panel.paste();
+        }
+    }
+
+    /// Asks how to delete what is at the cursor, if that is anything on the
+    /// disk.
+    fn open_panel(&mut self, key: KeyCode) {
+        let id = match self.view {
+            View::Browser => self.browser.entry(),
+            View::Reclaimable => self.reclaimable.item(),
+        };
+        let now = (self.timer)();
+        self.panel = id.map(|id| Panel::open(&self.scan, id, &*self.deleter, key, now));
     }
 
     /// Shows the other view as it was left. An open summary closes, so that
@@ -161,6 +211,10 @@ impl App {
     }
 
     pub fn draw(&mut self, frame: &mut Frame) {
+        if let Some(panel) = &mut self.panel {
+            panel.draw(&self.scan, frame, (self.timer)());
+            return;
+        }
         if let Some(summary) = &mut self.summary {
             summary.draw(&self.scan, frame);
             return;
@@ -172,14 +226,35 @@ impl App {
     }
 }
 
+/// Waits for a running deletion when kspace ends by an error or a crash, as that
+/// could leave a folder half deleted. It can't when kspace is killed.
+struct FinishDeleting(App);
+
+impl Drop for FinishDeleting {
+    fn drop(&mut self) {
+        if let Some(panel) = &mut self.0.panel
+            && panel.is_deleting()
+        {
+            // There may be nobody left to read it.
+            let _ = writeln!(io::stderr(), "kspace: finishing what is being deleted…");
+            panel.finish_deleting();
+        }
+    }
+}
+
 /// Takes over the terminal and shows the app until the user quits. The
 /// terminal is left as it was, even after a panic.
 pub fn run(app: App) -> io::Result<()> {
+    let mut app = FinishDeleting(app);
     let crashes = Arc::default();
     let result = match ratatui::try_init() {
         Ok(mut terminal) => {
             hold_background_crashes(&crashes);
-            let result = show(&mut terminal, app);
+            // Pasted text then comes as such, and not as keys. Terminals that
+            // don't know this ignore it.
+            let result = execute!(io::stdout(), EnableBracketedPaste)
+                .and_then(|()| show(&mut terminal, &mut app.0));
+            let _ = execute!(io::stdout(), DisableBracketedPaste);
             ratatui::restore();
             result
         }
@@ -205,6 +280,7 @@ fn hold_background_crashes(crashes: &Arc<Mutex<Vec<String>>>) {
     let restore_and_print = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
         if thread::current().id() == interface {
+            let _ = execute!(io::stdout(), DisableBracketedPaste);
             restore_and_print(info);
             print_held(&crashes);
         } else if let Ok(mut crashes) = crashes.lock() {
@@ -219,17 +295,18 @@ fn print_held(crashes: &Mutex<Vec<String>>) {
     }
 }
 
-fn show(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
+fn show(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     while !app.should_quit() {
         let changed = app.update();
         terminal.draw(|frame| app.draw(frame))?;
         // More results may already be waiting after an update that found some.
         let wait = if changed { Duration::ZERO } else { TICK };
-        if event::poll(wait)?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            app.press(key);
+        if event::poll(wait)? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => app.press(key),
+                Event::Paste(_) => app.paste(),
+                _ => {}
+            }
         }
     }
     Ok(())

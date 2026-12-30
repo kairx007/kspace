@@ -11,7 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{env, thread};
 
-use kspace_core::{EntryId, EntryKind, NewEntry, Scan, sample};
+use kspace_core::{
+    Allowed, Checking, Deleter, Deletion, EntryId, EntryKind, Level, NewEntry, Outcome, Request,
+    Scan, ScannedItem, sample,
+};
 use kspace_tui::{App, run};
 use rustix::process::setsid;
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
@@ -89,7 +92,12 @@ impl Pty {
     }
 
     fn press(&mut self, key: char) {
-        write!(self.keyboard, "{key}").unwrap();
+        self.send(&key.to_string());
+    }
+
+    /// Sends all of it at once, as a paste would.
+    fn send(&mut self, keys: &str) {
+        self.keyboard.write_all(keys.as_bytes()).unwrap();
     }
 
     #[track_caller]
@@ -494,6 +502,92 @@ fn a_crash_after_one_in_the_background_reports_both() {
 }
 
 #[test]
+fn keys_that_were_waiting_and_pasted_text_never_delete() {
+    let mut pty = Pty::new();
+    // Never triggered, so this is only the sample data.
+    let child = pty.start(&mut crash_example("interface", Path::new("/nowhere")));
+    pty.wait_for("6.2 GB");
+    pty.press('j');
+    pty.wait_for(">   1.2 GB");
+
+    pty.send("dt");
+    pty.wait_for("Wait, then press it again");
+    pty.wait_for("> Esc   Cancel");
+    // Long enough for the next key to count.
+    thread::sleep(Duration::from_millis(2_300));
+
+    pty.send("\x1b[200~t\x1b[201~");
+    // Once this shows, the paste has been taken in too.
+    pty.send("\x1b[B");
+    pty.wait_for("> t     Move to Trash");
+    assert!(!pty.text().contains("Result"), "{}", pty.text());
+    thread::sleep(Duration::from_millis(400));
+
+    pty.press('t');
+    pty.wait_for("Moved to the Trash");
+    thread::sleep(Duration::from_millis(2_300));
+    pty.press('q');
+    assert!(wait(child).success());
+    pty.assert_restored();
+}
+
+#[test]
+fn a_crash_while_deleting_leaves_nothing_half_deleted() {
+    let mut pty = Pty::new();
+    let folder = tempfile::tempdir().unwrap();
+    let trigger = folder.path().join("crash");
+    let child = pty.start(&mut crash_example("deleting", &trigger));
+    pty.wait_for("6.2 GB");
+    pty.press('j');
+    pty.press('d');
+    pty.wait_for("Move to Trash");
+    thread::sleep(Duration::from_millis(500));
+    pty.press('t');
+    pty.wait_for("Moving to the Trash");
+
+    fs::write(&trigger, "").unwrap();
+
+    assert!(!wait(child).success());
+    assert!(trigger.with_extension("deleted").exists());
+    let text = pty.assert_restored();
+    assert!(text.contains("panicked at"), "{text}");
+    assert!(text.contains("finishing what is being deleted"), "{text}");
+}
+
+/// Pretends to delete something that takes until a while after the crash.
+struct SlowDeleter(PathBuf);
+
+impl Deleter for SlowDeleter {
+    fn check(&self, _: Vec<ScannedItem>) -> Checking {
+        let (checking, reporter) = Checking::channel(1);
+        let allowed = Allowed {
+            level: Level::Safe,
+            warnings: vec![],
+        };
+        reporter.checked(0, Ok(allowed));
+        checking
+    }
+
+    fn delete(&self, requests: Vec<Request>) -> Deletion {
+        let (deletion, reporter) = Deletion::channel(&requests);
+        let trigger = self.0.clone();
+        thread::spawn(move || {
+            reporter.started(0);
+            for exists in [true, false] {
+                while trigger.exists() != exists {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            thread::sleep(Duration::from_millis(500));
+            fs::write(trigger.with_extension("deleted"), "").unwrap();
+            reporter.ended(0, Outcome::Trashed);
+            reporter.finish(Some(0));
+        });
+        deletion
+    }
+}
+
+#[test]
 fn a_terminal_without_a_keyboard_is_an_error() {
     let mut pty = Pty::new();
     let folder = tempfile::tempdir().unwrap();
@@ -529,12 +623,21 @@ fn crashing_kspace() {
         return;
     };
     let (scan, reporter) = sample::unfinished();
+    let app = if place == "deleting" {
+        App::new(scan, SlowDeleter(PathBuf::from(&trigger)))
+    } else {
+        App::new(scan, sample::deleter())
+    };
     thread::spawn(move || {
         while !Path::new(&trigger).exists() {
             thread::sleep(Duration::from_millis(5));
         }
+        if place == "deleting" {
+            // Long enough for the deleter to see the file.
+            thread::sleep(Duration::from_millis(100));
+        }
         fs::remove_file(&trigger).unwrap();
-        if place != "interface" {
+        if matches!(place.as_str(), "background" | "both") {
             let scanner = thread::spawn(|| panic!("scanner crashed on purpose"));
             assert!(scanner.join().is_err());
         }
@@ -545,7 +648,7 @@ fn crashing_kspace() {
         reporter.folder_done(unknown_id());
         thread::park();
     });
-    run(App::new(scan, sample::deleter())).unwrap();
+    run(app).unwrap();
 }
 
 fn unknown_id() -> EntryId {

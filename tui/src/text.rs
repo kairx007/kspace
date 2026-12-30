@@ -12,16 +12,39 @@ const CUT: &str = "…";
 /// How many columns [`bar`] takes up.
 const BAR_WIDTH: u16 = 10;
 
-/// A name or path without anything that could move the cursor, change colours
-/// or reverse the text around it.
+/// A name or path without anything that could move the cursor, change colours,
+/// reverse the text around it or go unnoticed.
 pub fn printable(name: &OsStr) -> String {
     let unprintable = |c: char| {
         c.is_control()
             // Line separators, and marks that change the reading direction.
             || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
             || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}')
+            // Characters that leave no trace on screen.
+            || matches!(c, '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}')
+            || matches!(c, '\u{ad}' | '\u{200b}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
     };
     name.to_string_lossy().replace(unprintable, "\u{fffd}")
+}
+
+/// Whether someone who sees a name can type it. Otherwise it holds something
+/// that isn't visible, or that keyboards make in another way.
+pub(crate) fn can_type(name: &str) -> bool {
+    let shown = printable(name.as_ref());
+    // That character also stands for whatever isn't valid text.
+    !shown.contains('\u{fffd}')
+        && graphemes(name).iter().all(|&(symbol, width)| {
+            // Emoji may be joined, and come whole from the emoji picker.
+            let joined = symbol.contains(['\u{200c}', '\u{200d}']);
+            // Accents apart from their letter, and other spaces.
+            let odd = |c: char| {
+                matches!(c, '\u{300}'..='\u{36f}' | '\u{3099}' | '\u{309a}')
+                    // Parts of Korean syllables.
+                    || matches!(c, '\u{1100}'..='\u{11ff}')
+                    || (c.is_whitespace() && c != ' ')
+            };
+            width > 0 && (width > 1 || !joined) && !symbol.contains(odd)
+        })
 }
 
 pub(crate) fn width(text: &str) -> usize {
@@ -104,6 +127,22 @@ pub(crate) fn wrap(text: &str, max: u16) -> Vec<String> {
             used += width;
             lines.last_mut().expect("never empty").push_str(symbol);
         }
+    }
+    lines
+}
+
+/// Breaks text into lines of at most `max` columns wherever they are full, so
+/// that every space stays.
+pub(crate) fn break_exact(text: &str, max: u16) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    let mut used = 0;
+    for (symbol, width) in graphemes(text) {
+        if used + width > max.into() && used > 0 {
+            lines.push(String::new());
+            used = 0;
+        }
+        used += width;
+        lines.last_mut().expect("never empty").push_str(symbol);
     }
     lines
 }
