@@ -5,6 +5,7 @@
 //! does so through a [`Reporter`], so sample data and the real disk look the
 //! same to the caller.
 
+mod cloud;
 mod disk;
 mod reporter;
 pub mod sample;
