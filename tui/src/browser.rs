@@ -13,10 +13,11 @@ use crate::page::{self, Name, Page};
 use crate::status::{self, Subject};
 use crate::text::{self, keep_end, keep_start, printable};
 
-const KEYS: [&str; 6] = [
+const KEYS: [&str; 7] = [
     "↑↓ move",
     "→ open",
     "← up",
+    "d delete",
     "Tab reclaimable",
     "s summary",
     "q quit",
@@ -72,6 +73,11 @@ impl Browser {
 
     pub(crate) fn move_up(&mut self) {
         self.list.move_up();
+    }
+
+    /// The entry at the cursor, which is never the scanned folder itself.
+    pub(crate) fn entry(&self) -> Option<EntryId> {
+        self.list.cursor()
     }
 
     /// Opens the entry at the cursor if it is a folder.

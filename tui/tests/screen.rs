@@ -370,7 +370,7 @@ fn entries_are_sorted_by_size_with_readable_sizes_and_a_proportion_bar() {
         "       0 B            dev.sock                              ",
         "       0 B            empty/                                ",
         "Scan finished, partly unreadable: 19 items, 6.2 GB found    ",
-        "At least 6.2 GB     ← up  Tab reclaimable  s summary  q quit",
+        "At least 6.2 GB           Tab reclaimable  s summary  q quit",
     ]);
 }
 
@@ -597,7 +597,7 @@ fn a_running_scan_shows_progress_and_marks_unfinished_and_unreadable_folders() {
         "       0 B            dev.sock                              ",
         "       0 B            empty/                                ",
         "Scanning… 19 items, 6.2 GB found so far                     ",
-        "6.2 GB so far       ← up  Tab reclaimable  s summary  q quit",
+        "6.2 GB so far   d delete  Tab reclaimable  s summary  q quit",
     ]);
 
     let more = vec![new_entry("more", EntryKind::File, 2_000_000_000); 1_500];
@@ -1121,7 +1121,7 @@ fn opening_a_category_lists_its_items_with_level_size_age_and_evidence() {
         "projects/engine/target                                                          ",
         "Evidence: Cargo.toml                                                            ",
         "Scan finished: 33 items, 21.8 GB found                                          ",
-        "Total 8.0 GB       ↑↓ move  ← back  Tab folders  s summary  o sort: size  q quit",
+        "Total 8.0 GB      ← back  d delete  Tab folders  s summary  o sort: size  q quit",
     ]);
 
     screen.press('j');
@@ -1347,7 +1347,8 @@ fn nothing_is_selected_automatically_or_looks_like_it() {
         screen.press(key);
     }
     for text in seen {
-        let lower = text.to_lowercase();
+        // The key is always listed.
+        let lower = text.to_lowercase().replace("d delete", "");
         for hint in ["select", "delete", "trash", "[", "✓", "✔", "●", "*"] {
             assert!(!lower.contains(hint), "{hint:?} in\n{text}");
         }

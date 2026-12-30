@@ -25,8 +25,7 @@ const LEVEL_MIN_WIDTH: u16 = 28;
 /// Taking in this many items takes about a millisecond at most.
 const QUICK_TO_SORT: u64 = 2_000;
 
-/// Only shows what was found. The cursor is for moving around, and marks
-/// nothing for deletion.
+/// Only shows what was found. The cursor marks nothing for deletion by itself.
 pub(crate) struct ReclaimableView {
     subject: Subject,
     totals: BTreeMap<Category, Total>,
@@ -140,6 +139,11 @@ impl ReclaimableView {
         }
     }
 
+    /// The item at the cursor. A category is none.
+    pub(crate) fn item(&self) -> Option<EntryId> {
+        self.opened.as_ref()?.list.cursor()
+    }
+
     /// Goes back to the categories, with the cursor on the one just left.
     pub(crate) fn go_back(&mut self) {
         self.opened = None;
@@ -174,6 +178,7 @@ impl ReclaimableView {
                 keys: &[
                     "↑↓ move",
                     "← back",
+                    "d delete",
                     "Tab folders",
                     "s summary",
                     sort,
@@ -305,7 +310,7 @@ fn item_row(id: EntryId, item: &Item, now: SystemTime, scan: &Scan, width: u16) 
     let mark = status::mark(&entry, scan.state());
     let mut start = page::mark_and_size(mark, entry.size, width);
     if width >= LEVEL_MIN_WIDTH {
-        start += &format!("{:<7} ", level(item.level));
+        start += &format!("{:<7} ", status::level(item.level));
     }
     if width >= AGE_MIN_WIDTH {
         let age = item.modified.map(|time| text::age(time, now));
@@ -320,12 +325,4 @@ fn item_row(id: EntryId, item: &Item, now: SystemTime, scan: &Scan, width: u16) 
         min_width: None,
     };
     name.after(start, width)
-}
-
-fn level(level: Level) -> &'static str {
-    match level {
-        Level::Safe => "Safe",
-        Level::Careful => "Careful",
-        Level::Protected => "Protected",
-    }
 }
