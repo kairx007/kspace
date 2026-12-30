@@ -2,7 +2,10 @@ use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
+use crate::detector::Detection;
+use crate::reclaimable::Protection;
 use crate::scan::Cause;
 use crate::tree::{EntryId, EntryKind, Unreadable};
 
@@ -36,12 +39,18 @@ pub(crate) enum Report {
     Entries(EntryId, Vec<NewEntry>),
     Unreadable(EntryId, Unreadable),
     Done(EntryId),
+    Protected(EntryId, Protection),
+    Detected(EntryId, Detection),
+    Modified(EntryId, SystemTime),
     Finished(Option<MacUsage>),
 }
 
 /// An entry as first reported.
 #[derive(Clone, Debug)]
 pub struct NewEntry {
+    /// The file name. Directly inside the root it may also be a full path, for
+    /// a scan made of locations that are far apart. Those must not overlap, or
+    /// what they share is counted twice.
     pub name: OsString,
     pub kind: EntryKind,
     /// Disk space the entry itself occupies, in bytes, without its contents.
@@ -84,6 +93,34 @@ impl Reporter {
     /// Ends a folder that couldn't be read, or only in part.
     pub fn folder_unreadable(&self, folder: EntryId, reason: Unreadable) {
         self.send(Report::Unreadable(folder, reason));
+    }
+
+    /// Reports that kspace must never delete an entry. Neither what this
+    /// protects nor any folder around it is reclaimable then. Report it before
+    /// anything detected at or inside the entry: an item that this rules out
+    /// may already have replaced others inside it.
+    pub fn protected(&self, id: EntryId, protection: Protection) {
+        self.send(Report::Protected(id, protection));
+    }
+
+    /// Reports that a detector recognised an entry. Reporting it again
+    /// replaces what was said before, but not when it was modified.
+    ///
+    /// Items inside another item are left out, so sizes can be added up.
+    /// Protected ones, and those holding anything protected, are left out too.
+    ///
+    /// If a check that could make an item careful is still to come, report it
+    /// as careful first, in case the scan is cancelled before then.
+    pub fn detected(&self, id: EntryId, detection: Detection) {
+        self.send(Report::Detected(id, detection));
+    }
+
+    /// Reports a time at which a detected item's project was modified or, for
+    /// an item without a project, the item itself. The latest time counts, so
+    /// this can be called whenever a later one is found. Report the item first,
+    /// because times for anything else are dropped.
+    pub fn modified(&self, id: EntryId, time: SystemTime) {
+        self.send(Report::Modified(id, time));
     }
 
     /// Ends the scan, after every folder has been ended. Pass the usage when

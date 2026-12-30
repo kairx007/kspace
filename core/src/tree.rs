@@ -56,7 +56,8 @@ pub enum Unreadable {
 #[derive(Clone, Copy, Debug)]
 pub struct Entry<'a> {
     pub id: EntryId,
-    /// The entry's file name. For the root, the whole path.
+    /// The entry's file name. For the root, the whole path. Locations far apart
+    /// that are listed directly inside the root have their whole path too.
     pub name: &'a OsStr,
     pub kind: EntryKind,
     /// Disk space occupied, in bytes, including everything found inside so far.
@@ -248,7 +249,13 @@ impl Tree {
         OsStr::from_bytes(&self.names[node.name_start..][..node.name_len as usize])
     }
 
-    fn with_ancestors(&self, id: EntryId) -> impl Iterator<Item = EntryId> {
+    /// Whether an entry is `folder` or anywhere inside it.
+    pub(crate) fn is_inside(&self, id: EntryId, folder: EntryId) -> bool {
+        self.with_ancestors(id).any(|around| around == folder)
+    }
+
+    /// An entry, the folder holding it, and so on up to the root.
+    pub(crate) fn with_ancestors(&self, id: EntryId) -> impl Iterator<Item = EntryId> {
         std::iter::successors(Some(id), |id| self.parent(*id))
     }
 }
