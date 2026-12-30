@@ -9,9 +9,9 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, OsStr, OsString, c_char};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
-use std::{fs, io, ptr};
+use std::{env, fs, io, ptr};
 
 use plist::Value;
 use rustix::io::Errno;
@@ -31,6 +31,8 @@ const DATA_VOLUME: &str = "System/Volumes/Data";
 pub(crate) struct Mac {
     /// `/`, except in tests.
     root: PathBuf,
+    /// The user's home folder, if it is known.
+    home: Option<PathBuf>,
     mounts: Vec<Mount>,
     firmlinks: Vec<Firmlink>,
     /// Whether macOS gave this program Full Disk Access.
@@ -162,8 +164,10 @@ impl Mac {
                 (Ok(system), Ok(data)) if system == data
             )
         });
+        let home = env::home_dir().filter(|home| home.is_absolute());
         Ok(Self {
             root,
+            home: home.map(|home| fs::canonicalize(&home).unwrap_or(home)),
             mounts: mounts()?,
             firmlinks,
             // macOS has no way to ask, but reading this folder takes it and
@@ -173,6 +177,21 @@ impl Mac {
                 limit: Duration::from_secs(10),
             }),
         })
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn home(&self) -> Option<&Path> {
+        self.home.as_deref()
+    }
+
+    /// Whether looking at `path` can't end up waiting for a server.
+    pub(crate) fn is_local(&self, path: &Path) -> bool {
+        let path = without_dots(path);
+        let mut remote = self.mounts.iter().filter(|mount| !mount.local);
+        !remote.any(|mount| self.paths(&mount.path).any(|mount| path.starts_with(mount)))
     }
 
     /// Whether scanning `path` covers the whole Mac.
@@ -363,6 +382,20 @@ impl Mac {
     }
 }
 
+/// The path with `..` worked out from the names alone.
+fn without_dots(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                plain.pop();
+            }
+            component => plain.push(component),
+        }
+    }
+    plain
+}
+
 /// Reads lines such as `/Users`, a tab and `Users`, the second being relative
 /// to the Data volume.
 fn parse_firmlinks(list: &str, data: &Path) -> Vec<Firmlink> {
@@ -449,6 +482,7 @@ pub(crate) mod tests {
     pub(crate) fn bare(root: &Path) -> Mac {
         Mac {
             root: root.into(),
+            home: None,
             mounts: Vec::new(),
             firmlinks: Vec::new(),
             full_disk_access: false,
@@ -489,17 +523,17 @@ pub(crate) mod tests {
         ))
     }
 
-    struct Pretend {
+    pub(crate) struct Pretend {
         _temp: tempfile::TempDir,
-        root: PathBuf,
-        mac: Mac,
+        pub(crate) root: PathBuf,
+        pub(crate) mac: Mac,
         asked: Arc<Mutex<Vec<String>>>,
     }
 
     impl Pretend {
         /// A system and a Data volume. As no test can make a firmlink, what
         /// is behind one is written to both of its paths.
-        fn new(answers: Vec<(&'static str, String)>) -> Self {
+        pub(crate) fn new(answers: Vec<(&'static str, String)>) -> Self {
             let temp = tempfile::tempdir().unwrap();
             let root = fs::canonicalize(temp.path()).unwrap();
             let programs = FakePrograms {
@@ -548,6 +582,17 @@ pub(crate) mod tests {
                 file_system: file_system.into(),
                 local,
             });
+        }
+
+        pub(crate) fn set_home(&mut self, path: &str) {
+            self.mac.home = Some(self.root.join(path));
+        }
+
+        /// Creates an empty file, with the folders around it.
+        pub(crate) fn touch(&self, path: &str) {
+            let path = self.root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
         }
 
         /// Writes a file of 1 MB, with the folders around it.
@@ -856,6 +901,20 @@ pub(crate) mod tests {
 
         assert!(summary.used > 0);
         assert_eq!(summary.causes, []);
+    }
+
+    #[test]
+    fn a_network_share_is_not_local_by_any_path() {
+        let mac = crowded().mac;
+        for (path, local) in [
+            ("Volumes/Team Share/project", false),
+            ("Users/sam/../../Volumes/Team Share", false),
+            ("System/Volumes/Data/Volumes/Team Share", false),
+            ("Volumes/Team Share/../Backup", true),
+            ("Users/sam", true),
+        ] {
+            assert_eq!(mac.is_local(&mac.root.join(path)), local, "{path}");
+        }
     }
 
     #[test]

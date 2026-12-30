@@ -117,13 +117,19 @@ pub trait Detector: Send + Sync {
 #[derive(Clone, Copy, Debug)]
 pub struct Candidate<'a> {
     path: &'a Path,
+    /// Kept because every detector asks for it, for every entry of a scan.
+    name: &'a OsStr,
     kind: EntryKind,
 }
 
 impl<'a> Candidate<'a> {
     /// `path` is the full path, not leading through symbolic links.
     pub fn new(path: &'a Path, kind: EntryKind) -> Self {
-        Self { path, kind }
+        Self {
+            path,
+            name: path.file_name().unwrap_or_default(),
+            kind,
+        }
     }
 
     pub fn path(&self) -> &'a Path {
@@ -131,13 +137,18 @@ impl<'a> Candidate<'a> {
     }
 
     pub fn name(&self) -> &'a OsStr {
-        self.path.file_name().unwrap_or_default()
+        self.name
     }
 
     /// A file or symbolic link can have the name of a folder that is
     /// reclaimable, so check this too.
     pub fn kind(&self) -> EntryKind {
         self.kind
+    }
+
+    /// Whether this is a folder of exactly this name.
+    pub fn is_folder_named(&self, name: &str) -> bool {
+        self.kind == EntryKind::Folder && self.name == name
     }
 
     /// The folder holding the candidate.
@@ -148,9 +159,17 @@ impl<'a> Candidate<'a> {
     /// Whether the same folder holds a file of this name. Folders and symbolic
     /// links don't count.
     pub fn has_file_beside(&self, name: &str) -> bool {
-        self.path
-            .with_file_name(name)
-            .symlink_metadata()
-            .is_ok_and(|metadata| metadata.is_file())
+        is_file(&self.path.with_file_name(name))
     }
+
+    /// Whether the candidate is a folder that directly holds a file of this
+    /// name. Folders and symbolic links don't count.
+    pub fn has_file_inside(&self, name: &str) -> bool {
+        self.kind == EntryKind::Folder && is_file(&self.path.join(name))
+    }
+}
+
+fn is_file(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_file())
 }
