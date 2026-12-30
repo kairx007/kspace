@@ -8,6 +8,14 @@ const NAMES_LIMIT: usize = 512 << 20;
 /// The lengths of SHA-1 and SHA-256.
 const HASHES: [usize; 2] = [20, 32];
 
+/// The bits of a mode that say what an entry is, and what they can be.
+pub(crate) const KIND: u32 = 0o170_000;
+pub(crate) const FOLDER: u32 = 0o040_000;
+pub(crate) const FILE: u32 = 0o100_000;
+pub(crate) const LINK: u32 = 0o120_000;
+/// A repo inside this one, by its commit.
+pub(crate) const REPO: u32 = 0o160_000;
+
 /// Stands for a name that isn't plain ASCII. No file name contains it.
 const UNCLEAR: u8 = b'/';
 
@@ -62,7 +70,7 @@ impl Index {
 /// Whether letter case and the ways to write an accent make a difference
 /// depends on the disk, so they never do here. Names with other than ASCII
 /// letters all count as the same, which errs on the careful side.
-fn comparable(path: &[u8]) -> Box<[u8]> {
+pub(crate) fn comparable(path: &[u8]) -> Box<[u8]> {
     let mut result = Vec::with_capacity(path.len());
     for (number, name) in path.split(|&byte| byte == b'/').enumerate() {
         if number > 0 {
@@ -109,6 +117,30 @@ fn push_as_ascii(name: &[u8], result: &mut Vec<u8>) -> bool {
     true
 }
 
+/// One entry of an index, as git stored it.
+#[derive(Clone, Copy)]
+pub(crate) struct Entry<'a> {
+    /// Relative to the repo's folder. For a folder listed without what is
+    /// inside, it doesn't end in a slash.
+    pub(crate) path: &'a [u8],
+    pub(crate) mode: u32,
+    pub(crate) hash: &'a [u8],
+    /// When the file last changed in any way, when git last looked: seconds
+    /// and nanoseconds.
+    pub(crate) changed: [u32; 2],
+    /// The same for when it was last written to.
+    pub(crate) modified: [u32; 2],
+    /// The last 32 bits of each.
+    pub(crate) inode: u32,
+    pub(crate) size: u32,
+    /// Whether this is one side of a conflict.
+    pub(crate) in_conflict: bool,
+    /// Whether the user told git to leave the file out of the working folder.
+    pub(crate) skipped: bool,
+    /// Whether the user only announced that the file will be added.
+    pub(crate) announced: bool,
+}
+
 /// Reads from the start of what is left.
 struct Reader<'a>(&'a [u8]);
 
@@ -149,6 +181,26 @@ impl<'a> Reader<'a> {
 }
 
 fn parse(bytes: &[u8], hash: usize) -> Option<Index> {
+    let mut index = Index {
+        files: Vec::new(),
+        folders: Vec::new(),
+    };
+    read(bytes, hash, &mut |entry| {
+        let list = match entry.mode & KIND {
+            FOLDER => &mut index.folders,
+            _ => &mut index.files,
+        };
+        list.push(comparable(entry.path));
+    })?;
+    index.files.sort_unstable();
+    index.folders.sort_unstable();
+    Some(index)
+}
+
+/// Passes on every entry of an index whose hashes have this length. `None` if
+/// there is anything in it that isn't understood, which may come out only
+/// after some entries.
+pub(crate) fn read(bytes: &[u8], hash: usize, each: &mut dyn FnMut(Entry)) -> Option<()> {
     // The hash at the end covers the whole file.
     let mut reader = Reader(bytes.get(..bytes.len().checked_sub(hash)?)?);
     if reader.take(4)? != b"DIRC" {
@@ -158,26 +210,28 @@ fn parse(bytes: &[u8], hash: usize) -> Option<Index> {
     if !(2..=4).contains(&version) {
         return None;
     }
-    let mut index = Index {
-        files: Vec::new(),
-        folders: Vec::new(),
-    };
     let mut names = 0;
     let mut name = Vec::new();
     for _ in 0..reader.number()? {
         let before = reader.0.len();
-        // Times and numbers of the file when it was last looked at.
-        reader.take(24)?;
+        let changed = [reader.number()?, reader.number()?];
+        let modified = [reader.number()?, reader.number()?];
+        // The disk.
+        reader.take(4)?;
+        let inode = reader.number()?;
         let mode = reader.number()?;
-        // Owner, size and hash.
-        reader.take(12 + hash)?;
+        // The owner.
+        reader.take(8)?;
+        let size = reader.number()?;
+        let hash = reader.take(hash)?;
         let flags = reader.short()?;
         let extended = flags & 0x4000 != 0;
+        let mut more_flags = 0;
         if extended {
             if version == 2 {
                 return None;
             }
-            reader.take(2)?;
+            more_flags = reader.short()?;
         }
         let previous = std::mem::take(&mut name);
         if version == 4 {
@@ -199,16 +253,26 @@ fn parse(bytes: &[u8], hash: usize) -> Option<Index> {
         if name.len().min(0xfff) != length || name < previous || names > NAMES_LIMIT {
             return None;
         }
-        let (path, list) = match mode & 0o170_000 {
-            0o040_000 => (name.strip_suffix(b"/")?, &mut index.folders),
-            // A file, a link, or a repo inside this one.
-            0o100_000 | 0o120_000 | 0o160_000 => (&name[..], &mut index.files),
+        let path = match mode & KIND {
+            FOLDER => name.strip_suffix(b"/")?,
+            FILE | LINK | REPO => &name[..],
             _ => return None,
         };
         if path.split(|&byte| byte == b'/').any(<[u8]>::is_empty) {
             return None;
         }
-        list.push(comparable(path));
+        each(Entry {
+            path,
+            mode,
+            hash,
+            changed,
+            modified,
+            inode,
+            size,
+            in_conflict: flags & 0x3000 != 0,
+            skipped: more_flags & 0x4000 != 0,
+            announced: more_flags & 0x2000 != 0,
+        });
     }
     while !reader.0.is_empty() {
         let kind = reader.take(4)?;
@@ -221,7 +285,5 @@ fn parse(bytes: &[u8], hash: usize) -> Option<Index> {
             return None;
         }
     }
-    index.files.sort_unstable();
-    index.folders.sort_unstable();
-    Some(index)
+    Some(())
 }
