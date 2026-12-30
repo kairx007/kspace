@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use std::{io, panic, thread};
 
-use kspace_core::Scan;
+use kspace_core::{Deleter, Scan};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
 use ratatui::crossterm::terminal::is_raw_mode_enabled;
 use ratatui::{DefaultTerminal, Frame};
@@ -37,6 +37,8 @@ enum View {
 
 pub struct App {
     scan: Scan,
+    #[expect(dead_code, reason = "nothing in the interface deletes yet")]
+    deleter: Box<dyn Deleter>,
     subject: Subject,
     /// Tells the time that ages are relative to.
     clock: fn() -> SystemTime,
@@ -53,16 +55,25 @@ pub struct App {
 
 impl App {
     /// Shows a scan of a folder, starting with what is in it.
-    pub fn new(scan: Scan) -> Self {
-        Self::start(scan, Subject::Scan, View::Browser)
+    ///
+    /// Everything the user deletes goes through `deleter`. There is no default,
+    /// so that only the `kspace` command itself ever has the real one.
+    pub fn new(scan: Scan, deleter: impl Deleter + 'static) -> Self {
+        Self::start(scan, Box::new(deleter), Subject::Scan, View::Browser)
     }
 
-    /// Shows a Cache Check, starting with the caches it finds.
-    pub fn cache_check(scan: Scan) -> Self {
-        Self::start(scan, Subject::CacheCheck, View::Reclaimable)
+    /// Shows a Cache Check, starting with the caches it finds. For
+    /// `deleter`, see [`new`](Self::new).
+    pub fn cache_check(scan: Scan, deleter: impl Deleter + 'static) -> Self {
+        Self::start(
+            scan,
+            Box::new(deleter),
+            Subject::CacheCheck,
+            View::Reclaimable,
+        )
     }
 
-    fn start(scan: Scan, subject: Subject, view: View) -> Self {
+    fn start(scan: Scan, deleter: Box<dyn Deleter>, subject: Subject, view: View) -> Self {
         Self {
             browser: Browser::new(scan.tree(), subject),
             reclaimable: ReclaimableView::new(&scan, subject),
@@ -70,6 +81,7 @@ impl App {
             subject,
             clock: SystemTime::now,
             scan,
+            deleter,
             summary: None,
             key_pressed: false,
             should_quit: false,

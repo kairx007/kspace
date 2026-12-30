@@ -32,7 +32,7 @@ impl Screen {
 
     fn sized(scan: Scan, width: u16, height: u16) -> Self {
         Self {
-            app: App::new(scan),
+            app: App::new(scan, sample::deleter()),
             terminal: Terminal::new(TestBackend::new(width, height)).unwrap(),
         }
     }
@@ -129,6 +129,7 @@ fn new_entry(name: impl Into<OsString>, kind: EntryKind, size: u64) -> NewEntry 
         kind,
         size,
         cloud_only: false,
+        identity: None,
     }
 }
 
@@ -1078,7 +1079,7 @@ const TAB: KeyCode = KeyCode::Tab;
 /// The Reclaimable view, with ages relative to the time in the sample data.
 fn reclaimable(scan: Scan, width: u16, height: u16) -> Screen {
     let mut screen = Screen {
-        app: App::new(scan).with_clock(sample::now),
+        app: App::new(scan, sample::deleter()).with_clock(sample::now),
         ..Screen::sized(sample::folder(), width, height)
     };
     screen.draw();
@@ -1650,7 +1651,7 @@ fn a_scrolled_list_stays_where_it_is_when_switching_and_when_results_arrive() {
 /// What `kspace dev` shows, with ages relative to the time in the sample data.
 fn cache_check(scan: Scan, width: u16, height: u16) -> Screen {
     Screen {
-        app: App::cache_check(scan).with_clock(sample::now),
+        app: App::cache_check(scan, sample::deleter()).with_clock(sample::now),
         ..Screen::sized(sample::folder(), width, height)
     }
 }

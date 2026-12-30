@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::detector::Level;
+use crate::item::{Identity, ScannedItem};
 use crate::reclaimable::{Levels, Reclaimable};
 use crate::reporter::{MacUsage, Queue, Report, Reporter};
 use crate::tree::{DiskKind, EntryId, EntryKind, Tree, Unreadable};
@@ -180,6 +181,13 @@ impl Scan {
         self.levels.level(&self.tree, id)
     }
 
+    /// An entry as an item to check or delete. Walks everything inside it, which
+    /// takes a moment for millions of entries, so call this when the user asks
+    /// and not to draw. `id` must come from this scan.
+    pub fn item(&self, id: EntryId) -> ScannedItem {
+        ScannedItem::new(self, id)
+    }
+
     pub fn progress(&self) -> Progress {
         Progress {
             items: self.tree.len() as u64 - 1,
@@ -229,6 +237,11 @@ impl Scan {
                 kind,
             })
             .collect()
+    }
+
+    /// Says which folder the scanned one is. Without this it can't be deleted.
+    pub(crate) fn identify_root(&mut self, identity: Identity) {
+        self.tree.identify_root(identity);
     }
 
     fn apply(&mut self, report: Report) {

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::{env, fmt};
 
+use kspace_core::RealDeleter;
 use kspace_tui::{App, printable, run};
 
 const HELP: &str = r#"Shows where the disk space in a folder went, and which developer caches are on
@@ -37,9 +38,12 @@ fn main() -> ExitCode {
         Err(message) => return fail(2, format!("{message}. Try \"kspace --help\".")),
     };
     // Anything wrong is said before the terminal is taken over.
+    let deleter = RealDeleter::for_this_mac();
     let app = match request {
-        Request::Scan(folder) => kspace_core::scan(&folder).map(App::new),
-        Request::CacheCheck => kspace_core::check_caches().map(App::cache_check),
+        Request::Scan(folder) => kspace_core::scan(&folder).map(|scan| App::new(scan, deleter)),
+        Request::CacheCheck => {
+            kspace_core::check_caches().map(|scan| App::cache_check(scan, deleter))
+        }
         Request::Print(text) => {
             // Unlike println, this doesn't crash if nobody reads it.
             return match writeln!(io::stdout(), "{text}") {

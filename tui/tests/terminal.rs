@@ -545,7 +545,7 @@ fn crashing_kspace() {
         reporter.folder_done(unknown_id());
         thread::park();
     });
-    run(App::new(scan)).unwrap();
+    run(App::new(scan, sample::deleter())).unwrap();
 }
 
 fn unknown_id() -> EntryId {
@@ -555,6 +555,7 @@ fn unknown_id() -> EntryId {
         kind: EntryKind::File,
         size: 0,
         cloud_only: false,
+        identity: None,
     };
     reporter.entries(EntryId::ROOT, vec![entry; 1_000])[999]
 }

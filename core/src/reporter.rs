@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use crate::detector::Detection;
+use crate::item::Identity;
 use crate::reclaimable::Protection;
 use crate::scan::Cause;
 use crate::tree::{EntryId, EntryKind, Unreadable};
@@ -58,6 +59,9 @@ pub struct NewEntry {
     /// which may be reported before or after this one.
     pub size: u64,
     pub cloud_only: bool,
+    /// Which file or folder this is, by which a replacement is noticed before
+    /// it is deleted. Whatever has none can't be deleted.
+    pub identity: Option<Identity>,
 }
 
 /// What macOS says about the whole Mac, for scans of `/`.
