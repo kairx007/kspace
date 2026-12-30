@@ -4,16 +4,23 @@ use std::cmp::Reverse;
 
 use kspace_core::{Entry, EntryId, EntryKind, Scan, ScanState, Tree, Unreadable};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::text::{Line, Text};
 
 use crate::list::List;
 use crate::pace::Pace;
-use crate::page::{self, LIST_MIN_HEIGHT, Name, Page};
+use crate::page::{self, Name, Page};
 use crate::status;
 use crate::text::{self, keep_end, keep_start, printable};
 
-const KEYS: [&str; 5] = ["↑↓ move", "→ open", "← up", "s summary", "q quit"];
+const KEYS: [&str; 6] = [
+    "↑↓ move",
+    "→ open",
+    "← up",
+    "Tab reclaimable",
+    "s summary",
+    "q quit",
+];
 
 /// A note about an entry is left out if it leaves less than this for the name.
 const NAME_MIN_WIDTH: u16 = 10;
@@ -103,18 +110,12 @@ impl Browser {
             let message = status::nothing_to_list(&folder, scan.state());
             let lines = message.iter().flat_map(|line| text::wrap(line, area.width));
             let lines: Vec<_> = lines.map(Line::from).collect();
-            let height = lines.len() as u16;
             if self.list.is_empty() {
                 frame.render_widget(Text::from(lines), area);
                 return;
             }
             // The entries matter more when there isn't room for both.
-            if height + LIST_MIN_HEIGHT <= area.height {
-                let [list, message] =
-                    Layout::vertical([Constraint::Fill(1), Constraint::Length(height)]).areas(area);
-                frame.render_widget(Text::from(lines), message);
-                area = list;
-            }
+            area = page::draw_below(lines, frame, area);
         }
         self.list.draw(frame, area, |id, width| {
             row(&tree.entry(id), folder.size, scan.state(), width)
@@ -151,7 +152,7 @@ fn row(entry: &Entry, total: u64, state: ScanState, width: u16) -> Line<'static>
         cut: keep_start,
         is_folder: entry.kind == EntryKind::Folder,
         note: &status::note(entry, state),
-        min_width: NAME_MIN_WIDTH,
+        min_width: Some(NAME_MIN_WIDTH),
     };
     name.after(start, width)
 }

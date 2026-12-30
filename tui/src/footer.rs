@@ -7,11 +7,18 @@ use ratatui::text::Line;
 
 use crate::text;
 
-/// Draws `left` in the bottom row, and the keys if there is room.
+/// Between two keys, and between `left` and the keys.
+const GAP: &str = "  ";
+
+/// Draws `left` in the bottom row, and as many of the last keys as there is
+/// room for.
 pub(crate) fn draw(left: &str, keys: &[&str], frame: &mut Frame, area: Rect) {
-    let keys = keys.join("  ");
     frame.render_widget(left.bold(), area);
-    if text::width(left) + 2 + text::width(&keys) <= area.width.into() {
+    let room = usize::from(area.width).saturating_sub(text::width(left) + GAP.len());
+    let fitting = (0..keys.len())
+        .map(|first| keys[first..].join(GAP))
+        .find(|keys| text::width(keys) <= room);
+    if let Some(keys) = fitting {
         frame.render_widget(Line::from(keys).right_aligned().dim(), area);
     }
 }

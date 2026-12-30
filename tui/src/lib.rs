@@ -6,12 +6,13 @@ mod footer;
 mod list;
 mod pace;
 mod page;
+mod reclaimable;
 mod status;
 mod summary;
 mod text;
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use std::{io, panic, thread};
 
 use kspace_core::Scan;
@@ -20,16 +21,27 @@ use ratatui::crossterm::terminal::is_raw_mode_enabled;
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::browser::Browser;
+use crate::reclaimable::ReclaimableView;
 use crate::summary::Summary;
 pub use crate::text::printable;
 
 /// How long to wait for a key before looking for new results.
 const TICK: Duration = Duration::from_millis(50);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Browser,
+    Reclaimable,
+}
+
 pub struct App {
     scan: Scan,
+    /// Tells the time that ages are relative to.
+    clock: fn() -> SystemTime,
+    view: View,
     browser: Browser,
-    /// Shown instead of the browser while it is open.
+    reclaimable: ReclaimableView,
+    /// Shown instead of the view while it is open.
     summary: Option<Summary>,
     /// Whether any key was pressed. Until then nobody is browsing, so the
     /// summary can open by itself.
@@ -41,6 +53,9 @@ impl App {
     pub fn new(scan: Scan) -> Self {
         Self {
             browser: Browser::new(scan.tree()),
+            reclaimable: ReclaimableView::new(&scan),
+            view: View::Browser,
+            clock: SystemTime::now,
             scan,
             summary: None,
             key_pressed: false,
@@ -48,10 +63,19 @@ impl App {
         }
     }
 
+    /// Makes ages relative to another time than that of the system clock.
+    pub fn with_clock(self, clock: fn() -> SystemTime) -> Self {
+        Self { clock, ..self }
+    }
+
     /// Takes in new results and tells whether there were any.
     pub fn update(&mut self) -> bool {
         let changed = self.scan.update();
         self.browser.refresh(&self.scan, changed);
+        // Otherwise it catches up when it is shown.
+        if self.view == View::Reclaimable {
+            self.reclaimable.refresh(&self.scan, changed);
+        }
         if let Some(summary) = &mut self.summary {
             summary.refresh(&self.scan, changed);
         } else if changed && !self.key_pressed && self.scan.summary().is_some() {
@@ -62,10 +86,12 @@ impl App {
     }
 
     pub fn press(&mut self, key: KeyEvent) {
-        use KeyCode::{Char, Down, Enter, Esc, Left, Right, Up};
+        use KeyCode::{Char, Down, Enter, Esc, Left, Right, Tab, Up};
         self.key_pressed = true;
         if key.code == Char('q') {
             self.should_quit = true;
+        } else if key.code == Tab {
+            self.switch_view();
         } else if let Some(summary) = &mut self.summary {
             match key.code {
                 Down | Char('j') => summary.scroll_down(),
@@ -73,17 +99,36 @@ impl App {
                 Char('s') | Esc | Left | Char('h') => self.summary = None,
                 _ => {}
             }
+        } else if key.code == Char('s') {
+            self.summary = Some(Summary::new(&self.scan));
         } else {
-            let tree = self.scan.tree();
-            match key.code {
-                Down | Char('j') => self.browser.move_down(),
-                Up | Char('k') => self.browser.move_up(),
-                Right | Enter | Char('l') => self.browser.open(tree),
-                Left | Char('h') => self.browser.go_up(tree),
-                Char('s') => self.summary = Some(Summary::new(&self.scan)),
+            let scan = &self.scan;
+            match (key.code, self.view) {
+                (Down | Char('j'), View::Browser) => self.browser.move_down(),
+                (Down | Char('j'), View::Reclaimable) => self.reclaimable.move_down(),
+                (Up | Char('k'), View::Browser) => self.browser.move_up(),
+                (Up | Char('k'), View::Reclaimable) => self.reclaimable.move_up(),
+                (Right | Enter | Char('l'), View::Browser) => self.browser.open(scan.tree()),
+                (Right | Enter | Char('l'), View::Reclaimable) => self.reclaimable.open(scan),
+                (Left | Char('h'), View::Browser) => self.browser.go_up(scan.tree()),
+                (Left | Char('h'), View::Reclaimable) => self.reclaimable.go_back(),
+                (Char('o'), View::Reclaimable) => self.reclaimable.change_order(scan),
                 _ => {}
             }
         }
+    }
+
+    /// Shows the other view as it was left. An open summary closes, so that
+    /// Tab always leads to a view.
+    fn switch_view(&mut self) {
+        self.summary = None;
+        self.view = match self.view {
+            View::Browser => {
+                self.reclaimable.reload(&self.scan);
+                View::Reclaimable
+            }
+            View::Reclaimable => View::Browser,
+        };
     }
 
     pub fn should_quit(&self) -> bool {
@@ -91,9 +136,13 @@ impl App {
     }
 
     pub fn draw(&mut self, frame: &mut Frame) {
-        match &mut self.summary {
-            Some(summary) => summary.draw(&self.scan, frame),
-            None => self.browser.draw(&self.scan, frame),
+        if let Some(summary) = &mut self.summary {
+            summary.draw(&self.scan, frame);
+            return;
+        }
+        match self.view {
+            View::Browser => self.browser.draw(&self.scan, frame),
+            View::Reclaimable => self.reclaimable.draw(&self.scan, (self.clock)(), frame),
         }
     }
 }
