@@ -164,8 +164,11 @@ fn wait(mut child: Child) -> ExitStatus {
     }
 }
 
-fn kspace() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_kspace"))
+/// The whole program, for which `home` is the home folder.
+fn kspace(home: &TempDir) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kspace"));
+    command.env_clear().env("HOME", home.path());
+    command
 }
 
 /// A folder holding `photos/beach.jpg`, of 3 MB.
@@ -198,11 +201,14 @@ fn explore(command: &mut Command) {
 
 #[test]
 fn kspace_scans_the_current_folder() {
-    explore(kspace().current_dir(photos().path()));
+    let home = tempfile::tempdir().unwrap();
+    explore(kspace(&home).current_dir(photos().path()));
 }
 
 #[test]
 fn kspace_with_a_path_scans_that_folder() {
+    let home = tempfile::tempdir().unwrap();
+    let kspace = || kspace(&home);
     let folder = photos();
     explore(kspace().arg(folder.path()));
     // Relative to the current folder, even if it looks like an option.
@@ -496,8 +502,9 @@ fn a_crash_after_one_in_the_background_reports_both() {
 #[test]
 fn a_terminal_without_a_keyboard_is_an_error() {
     let mut pty = Pty::new();
+    let home = tempfile::tempdir().unwrap();
     let folder = tempfile::tempdir().unwrap();
-    let child = pty.start_with(kspace().arg(folder.path()), Stdio::null());
+    let child = pty.start_with(kspace(&home).arg(folder.path()), Stdio::null());
 
     assert_eq!(wait(child).code(), Some(1));
     let text = pty.assert_restored();
