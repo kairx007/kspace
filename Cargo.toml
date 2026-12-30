@@ -12,6 +12,8 @@ publish = false
 
 [workspace.dependencies]
 kspace-core = { path = "core" }
+libc = "0.2.192"
+plist = { version = "1.11.1", default-features = false }
 ratatui = "0.30.2"
 rustix = { version = "1.1.7", features = ["fs", "process", "pty", "termios"] }
 tempfile = "3.27.0"
