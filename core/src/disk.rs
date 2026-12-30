@@ -10,9 +10,10 @@ use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
 
 use crate::cloud;
+use crate::mac::{Boundaries, Boundary, Mac};
 use crate::reporter::{NewEntry, Reporter};
 use crate::scan::Scan;
-use crate::tree::{EntryId, EntryKind, Unreadable};
+use crate::tree::{EntryId, EntryKind};
 
 /// How many folders are read at once, and so how many are held open.
 const WORKERS: usize = 8;
@@ -51,22 +52,23 @@ impl error::Error for StartError {}
 /// Nothing is ever downloaded: cloud-only folders inside are reported without
 /// their contents, and scanning one directly fails to start.
 ///
-/// It doesn't yet stay on one disk or tell the reasons for unreadable folders
-/// apart.
+/// The scan stays on the disk that holds `path`, and names the others it finds
+/// attached inside. Scanning `/` covers the whole startup disk, and ends with
+/// a [summary](Scan::summary).
 pub fn scan(path: &Path) -> Result<Scan, StartError> {
     // On its own thread, because it must not download anything and the
     // caller's thread is not ours to restrict.
-    let (scan, reporter, root) = thread::scope(|scope| {
+    let (scan, reporter, root, mac) = thread::scope(|scope| {
         scope
             .spawn(|| start(path))
             .join()
             .expect("starting a scan doesn't panic")
     })?;
-    thread::spawn(move || walk(root, &reporter, cloud::is_cloud_only));
+    thread::spawn(move || walk(root, &reporter, &mac, cloud::is_cloud_only));
     Ok(scan)
 }
 
-fn start(path: &Path) -> Result<(Scan, Reporter, PathBuf), StartError> {
+fn start(path: &Path) -> Result<(Scan, Reporter, PathBuf, Mac), StartError> {
     let other = |source| StartError::Other {
         path: path.into(),
         source,
@@ -87,8 +89,9 @@ fn start(path: &Path) -> Result<(Scan, Reporter, PathBuf), StartError> {
     if cloud::is_cloud_only(&stat) {
         return Err(cloud_only());
     }
+    let mac = Mac::read().map_err(other)?;
     let (scan, reporter) = Scan::channel(&root, allocated(&stat));
-    Ok((scan, reporter, root))
+    Ok((scan, reporter, root, mac))
 }
 
 /// Scans everything inside `root`, returning once done or cancelled. `root`
@@ -96,9 +99,17 @@ fn start(path: &Path) -> Result<(Scan, Reporter, PathBuf), StartError> {
 ///
 /// `is_cloud_only` is a parameter because macOS doesn't let tests create
 /// entries that really are.
-fn walk(root: PathBuf, reporter: &Reporter, is_cloud_only: impl Fn(&Stat) -> bool + Sync) {
+pub(crate) fn walk(
+    root: PathBuf,
+    reporter: &Reporter,
+    mac: &Mac,
+    is_cloud_only: impl Fn(&Stat) -> bool + Sync,
+) {
+    let whole_mac = mac.is_root(&root);
     let walk = Walk {
         reporter,
+        mac,
+        boundaries: mac.boundaries(&root),
         is_cloud_only,
         folders: Folders::new(root),
         linked: Mutex::default(),
@@ -111,13 +122,16 @@ fn walk(root: PathBuf, reporter: &Reporter, is_cloud_only: impl Fn(&Stat) -> boo
     // Folders are left over if no worker was able to forbid downloads. The
     // scan then fails, because the reporter goes away without finishing it.
     if !reporter.is_cancelled() && walk.folders.lock().waiting.is_empty() {
-        reporter.finish(None);
+        let usage = whole_mac.then(|| mac.usage(&walk.boundaries).ok());
+        reporter.finish(usage.flatten());
     }
 }
 
 /// What the workers of one scan share.
 struct Walk<'a, C> {
     reporter: &'a Reporter,
+    mac: &'a Mac,
+    boundaries: Boundaries,
     is_cloud_only: C,
     folders: Folders,
     /// Device and inode of every file seen that has several hard links.
@@ -140,13 +154,9 @@ impl<C: Fn(&Stat) -> bool> Walk<'_, C> {
                 Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) if folder.id != EntryId::ROOT => {
                     self.reporter.folder_done(folder.id);
                 }
-                Err(errno) => self.reporter.folder_unreadable(
-                    folder.id,
-                    match errno {
-                        Errno::ACCESS | Errno::PERM => Unreadable::Permission,
-                        _ => Unreadable::Other,
-                    },
-                ),
+                Err(errno) => self
+                    .reporter
+                    .folder_unreadable(folder.id, self.mac.unreadable(errno, &folder.path)),
             }
         }
     }
@@ -159,6 +169,7 @@ impl<C: Fn(&Stat) -> bool> Walk<'_, C> {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW_ANY;
         let opened: OwnedFd = rustix::fs::open(&folder.path, flags, Mode::empty())?;
         let mut items = Dir::new(opened)?;
+        let boundaries = self.boundaries.inside(&folder.path);
         let mut entries = Vec::new();
         // Whatever can be read is still worth reporting after a failure.
         let mut result = Ok(());
@@ -168,7 +179,10 @@ impl<C: Fn(&Stat) -> bool> Walk<'_, C> {
             }
             let entry = item.and_then(|item| match item.file_name() {
                 name if name == c"." || name == c".." => Ok(None),
-                name => self.new_entry(&items, name).map(Some),
+                name => {
+                    let boundary = boundaries.and_then(|inside| inside.get(os_str(name)));
+                    self.found(&items, name, boundary.unwrap_or(&Boundary::Enter))
+                }
             });
             match entry {
                 Ok(entry) => entries.extend(entry),
@@ -184,33 +198,63 @@ impl<C: Fn(&Stat) -> bool> Walk<'_, C> {
         result
     }
 
-    fn report(&self, folder: &Folder, entries: Vec<NewEntry>) {
-        if entries.is_empty() {
+    fn report(&self, folder: &Folder, found: Vec<Found>) {
+        if found.is_empty() {
             return;
         }
-        // Each folder's path, or `None` if it is cloud-only.
+        let (entries, opens): (Vec<_>, Vec<_>) = found
+            .into_iter()
+            .map(|found| (found.entry, found.open))
+            .unzip();
+        // Each folder's path, or `None` if it isn't to be opened.
         let inside: Vec<_> = entries
             .iter()
+            .zip(opens)
             .enumerate()
-            .filter(|(_, entry)| entry.kind == EntryKind::Folder)
-            .map(|(index, entry)| {
-                let path = (!entry.cloud_only).then(|| folder.path.join(&entry.name));
-                (index, path)
-            })
+            .filter(|(_, (entry, _))| entry.kind == EntryKind::Folder)
+            .map(|(index, (entry, open))| (index, open.then(|| folder.path.join(&entry.name))))
             .collect();
         let ids = self.reporter.entries(folder.id, entries);
-        let mut found = Vec::new();
+        let mut queue = Vec::new();
         for (index, path) in inside {
             let id = ids[index];
             match path {
-                Some(path) => found.push(Folder { id, path }),
+                Some(path) => queue.push(Folder { id, path }),
                 None => self.reporter.folder_done(id),
             }
         }
-        self.folders.add(found);
+        self.folders.add(queue);
     }
 
-    fn new_entry(&self, folder: &Dir, name: &CStr) -> rustix::io::Result<NewEntry> {
+    /// Looks at one entry. `None` if it belongs elsewhere in the tree.
+    ///
+    /// Beyond a boundary, even reading metadata could wait for a server or
+    /// make macOS attach something, so the name has to do.
+    fn found(
+        &self,
+        folder: &Dir,
+        name: &CStr,
+        boundary: &Boundary,
+    ) -> rustix::io::Result<Option<Found>> {
+        let kind = match boundary {
+            Boundary::Enter => return self.look(folder, name).map(Some),
+            Boundary::Repeated => return Ok(None),
+            Boundary::Empty => EntryKind::Folder,
+            Boundary::Skip(kind) => EntryKind::SkippedDisk(*kind),
+            Boundary::SkipDevice(device) => EntryKind::SkippedDisk(self.mac.disk_kind(device)),
+        };
+        Ok(Some(Found {
+            entry: NewEntry {
+                name: os_str(name).into(),
+                kind,
+                size: 0,
+                cloud_only: false,
+            },
+            open: false,
+        }))
+    }
+
+    fn look(&self, folder: &Dir, name: &CStr) -> rustix::io::Result<Found> {
         let stat = rustix::fs::statat(folder.fd()?, name, AtFlags::SYMLINK_NOFOLLOW)?;
         let kind = match FileType::from_raw_mode(stat.st_mode) {
             FileType::Directory => EntryKind::Folder,
@@ -222,13 +266,27 @@ impl<C: Fn(&Stat) -> bool> Walk<'_, C> {
             let mut linked = self.linked.lock().expect("no panics while adding");
             !linked.insert((stat.st_dev, stat.st_ino))
         };
-        Ok(NewEntry {
-            name: OsStr::from_bytes(name.to_bytes()).into(),
-            kind,
-            size: if already_counted { 0 } else { allocated(&stat) },
-            cloud_only: (self.is_cloud_only)(&stat),
+        let cloud_only = (self.is_cloud_only)(&stat);
+        Ok(Found {
+            entry: NewEntry {
+                name: os_str(name).into(),
+                kind,
+                size: if already_counted { 0 } else { allocated(&stat) },
+                cloud_only,
+            },
+            open: kind == EntryKind::Folder && !cloud_only,
         })
     }
+}
+
+struct Found {
+    entry: NewEntry,
+    /// Whether to read what is inside.
+    open: bool,
+}
+
+fn os_str(name: &CStr) -> &OsStr {
+    OsStr::from_bytes(name.to_bytes())
 }
 
 struct Folder {
@@ -336,6 +394,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::mac::tests::bare;
     use crate::scan::ScanState;
 
     /// Only macOS can mark an entry cloud-only, so these tests put a harmless
@@ -373,7 +432,8 @@ mod tests {
         }
 
         let (mut scan, reporter) = Scan::channel(temp.path(), 0);
-        walk(fs::canonicalize(temp.path()).unwrap(), &reporter, |stat| {
+        let root = fs::canonicalize(temp.path()).unwrap();
+        walk(root.clone(), &reporter, &bare(&root), |stat| {
             stat.st_flags & STAND_IN != 0
         });
         scan.wait();
@@ -401,7 +461,7 @@ mod tests {
         fs::create_dir(&folder).unwrap();
 
         let (mut scan, reporter) = Scan::channel(&root, 0);
-        walk(root, &reporter, |_| {
+        walk(root.clone(), &reporter, &bare(&root), |_| {
             // The scan has just seen a folder here, and goes on to open it.
             if folder.is_dir() && !folder.is_symlink() {
                 fs::remove_dir(&folder).unwrap();
@@ -426,7 +486,8 @@ mod tests {
         let allowed = AtomicUsize::new(0);
 
         let (mut scan, reporter) = Scan::channel(temp.path(), 0);
-        walk(fs::canonicalize(temp.path()).unwrap(), &reporter, |_| {
+        let root = fs::canonicalize(temp.path()).unwrap();
+        walk(root.clone(), &reporter, &bare(&root), |_| {
             if !cloud::downloads_forbidden() {
                 allowed.fetch_add(1, Ordering::Relaxed);
             }
@@ -451,7 +512,8 @@ mod tests {
         let read = AtomicUsize::new(0);
         let shown = AtomicUsize::new(0);
 
-        walk(fs::canonicalize(temp.path()).unwrap(), &reporter, |_| {
+        let root = fs::canonicalize(temp.path()).unwrap();
+        walk(root.clone(), &reporter, &bare(&root), |_| {
             if read.fetch_add(1, Ordering::Relaxed) == 2_400 {
                 let mut scan = scan.lock().unwrap();
                 while scan.update() {}
@@ -472,7 +534,8 @@ mod tests {
         let scan = Mutex::new(scan);
         let read = AtomicUsize::new(0);
 
-        walk(fs::canonicalize(temp.path()).unwrap(), &reporter, |_| {
+        let root = fs::canonicalize(temp.path()).unwrap();
+        walk(root.clone(), &reporter, &bare(&root), |_| {
             if read.fetch_add(1, Ordering::Relaxed) == 9 {
                 scan.lock().unwrap().cancel();
             }

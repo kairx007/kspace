@@ -7,6 +7,8 @@
 
 mod cloud;
 mod disk;
+mod mac;
+mod programs;
 mod reporter;
 pub mod sample;
 mod scan;

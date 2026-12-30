@@ -45,7 +45,8 @@ pub struct NewEntry {
     pub name: OsString,
     pub kind: EntryKind,
     /// Disk space the entry itself occupies, in bytes, without its contents.
-    /// Zero for a hard link to a file already reported in this scan.
+    /// Zero for a hard link whose file is counted at another of its links,
+    /// which may be reported before or after this one.
     pub size: u64,
     pub cloud_only: bool,
 }
