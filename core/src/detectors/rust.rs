@@ -1,4 +1,5 @@
-use crate::detector::{Candidate, Category, Detection, Detector, Evidence};
+use super::contents::Contents;
+use crate::detector::{CACHE_TAG, Candidate, Category, Detection, Detector, Evidence};
 
 const MANIFEST: &str = "Cargo.toml";
 
@@ -22,5 +23,30 @@ impl Detector for BuildOutput {
         } else {
             Detection::careful(CATEGORY, None)
         })
+    }
+}
+
+/// What Cargo downloaded for all projects. Its installed commands are
+/// elsewhere, and never listed.
+pub(super) struct Downloads;
+
+impl Detector for Downloads {
+    fn detect(&self, candidate: &Candidate) -> Option<Detection> {
+        const CATEGORY: Category = Category::new("Cargo cache");
+        let has = |name| candidate.has_folder_inside(name);
+        if candidate.is_folder_named("registry") {
+            let contents = Contents::of(
+                candidate.path(),
+                |entry| entry.name == CACHE_TAG,
+                |entry| entry.is_folder && ["cache", "index", "src"].contains(&&*entry.name),
+            );
+            let by_cargo = has("index") && candidate.is_tagged_by("cargo");
+            return by_cargo.then(|| contents.cache(CATEGORY, CACHE_TAG));
+        }
+        // Whole repos, which someone may have worked in.
+        let by_cargo = candidate.is_folder_named("git")
+            && (has("db") || has("checkouts"))
+            && candidate.is_tagged_by("cargo");
+        by_cargo.then(|| Detection::careful(CATEGORY, Some(Evidence::new(CACHE_TAG))))
     }
 }

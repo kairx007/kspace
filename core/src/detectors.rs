@@ -1,11 +1,16 @@
-//! The detectors a scan uses, one module for each ecosystem.
+//! The detectors a scan uses, one module for each ecosystem. The
+//! caches that all projects share can have a module of their own.
 //!
 //! To add one, write it in the module of its ecosystem and list it in [`all`].
 
+mod app_caches;
+mod contents;
 mod homebrew;
 mod javascript;
+mod javascript_caches;
 mod jvm;
 mod python;
+mod python_caches;
 mod rust;
 mod xcode;
 
@@ -27,6 +32,17 @@ pub(crate) fn all() -> Vec<Box<dyn Detector>> {
         Box::new(xcode::DerivedData),
         Box::new(xcode::Simulators),
         Box::new(homebrew::Downloads),
+        Box::new(rust::Downloads),
+        Box::new(javascript_caches::NpmCache),
+        Box::new(javascript_caches::PnpmStore),
+        Box::new(javascript_caches::PnpmMetadata),
+        Box::new(javascript_caches::YarnCache),
+        Box::new(javascript_caches::YarnArchives),
+        Box::new(javascript_caches::BunCache),
+        Box::new(python_caches::PipCache),
+        Box::new(python_caches::UvCache),
+        // The last one, for whatever no other knows.
+        Box::new(app_caches::AppCache),
     ]
 }
 

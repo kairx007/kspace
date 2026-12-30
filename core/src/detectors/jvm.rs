@@ -1,7 +1,9 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::detector::{Candidate, Category, Detection, Detector, Evidence, is_file, read_mark};
+use crate::detector::{CACHE_TAG, Candidate, Category, Detection, Detector, Evidence, is_file};
+use crate::places::Tool;
 
 /// What Gradle downloaded and worked out for all projects. The settings and
 /// scripts of the user are beside this folder, never in it.
@@ -16,7 +18,10 @@ impl Detector for GradleCaches {
         if let Some(mark) = gradle_mark(candidate) {
             return Some(Detection::safe(CATEGORY, mark));
         }
-        let in_place = candidate.path().ends_with(".gradle/caches");
+        // Before version 8.1 there was no mark.
+        let in_place = candidate.path().ends_with(".gradle/caches")
+            || (candidate.is_named_cache(Tool::Gradle)
+                && folders_in(candidate.path()).any(|folder| is_gradles(&folder)));
         in_place.then(|| Detection::careful(CATEGORY, None))
     }
 }
@@ -32,7 +37,10 @@ impl Detector for GradleDistributions {
             return None;
         }
         let mark = gradle_mark(candidate);
-        let known = mark.is_some() || candidate.path().ends_with(".gradle/wrapper/dists");
+        let known = mark.is_some()
+            || candidate.path().ends_with(".gradle/wrapper/dists")
+            || (candidate.is_named_cache(Tool::Gradle)
+                && folders_in(candidate.path()).any(|folder| is_gradles(&folder)));
         known.then(|| Detection::careful(CATEGORY, mark))
     }
 }
@@ -40,11 +48,20 @@ impl Detector for GradleDistributions {
 /// Since version 8.1, Gradle marks its caches with a file that many tools use,
 /// but says in it that it was Gradle.
 fn gradle_mark(candidate: &Candidate) -> Option<Evidence> {
-    const MARK: &str = "CACHEDIR.TAG";
-    let text = read_mark(&candidate.path().join(MARK))?;
-    String::from_utf8_lossy(&text)
-        .contains("created by Gradle")
-        .then(|| Evidence::new(MARK))
+    let by_gradle = candidate.is_tagged_by("Gradle");
+    by_gradle.then(|| Evidence::new(CACHE_TAG))
+}
+
+/// Whether Gradle gave this folder its name: `modules-2` for downloads, or one
+/// for a version, such as `7.6.1` and `gradle-7.6.1-bin`.
+fn is_gradles(folder: &Path) -> bool {
+    let name = folder.file_name().and_then(OsStr::to_str);
+    name.is_some_and(|name| {
+        let is_number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        name == "modules-2"
+            || name.starts_with("gradle-")
+            || (name.contains('.') && name.split('.').all(is_number))
+    })
 }
 
 /// What Maven downloaded, together with what `mvn install` put there from
@@ -55,7 +72,7 @@ pub(super) struct MavenRepository;
 impl Detector for MavenRepository {
     fn detect(&self, candidate: &Candidate) -> Option<Detection> {
         const CATEGORY: Category = Category::new("Maven repository");
-        if !candidate.is_folder_named("repository") {
+        if !candidate.is_folder_named("repository") && !candidate.is_named_cache(Tool::Maven) {
             return None;
         }
         // Maven notes in this file where each download came from. It downloads

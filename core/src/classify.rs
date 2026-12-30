@@ -20,6 +20,7 @@ use crate::git::Repos;
 use crate::mac::Mac;
 use crate::memo::Memo;
 use crate::outside;
+use crate::places::Places;
 use crate::protected::{Place, Protected};
 use crate::reclaimable::Protection;
 use crate::reporter::Reporter;
@@ -35,6 +36,7 @@ pub(crate) struct Classifier<'a> {
     mac: &'a Mac,
     detectors: Vec<Box<dyn Detector>>,
     protected: Protected,
+    places: Places,
     repos: Repos<'a>,
     /// The ages of projects that start above the scanned folder.
     outside: Memo<Time>,
@@ -92,12 +94,18 @@ pub(crate) struct Listed<'a> {
 
 impl<'a> Classifier<'a> {
     /// The current thread must have downloads forbidden.
-    pub(crate) fn new(reporter: &'a Reporter, mac: &'a Mac) -> Self {
+    pub(crate) fn new(
+        reporter: &'a Reporter,
+        mac: &'a Mac,
+        protected: Protected,
+        places: Places,
+    ) -> Self {
         Self {
             reporter,
             mac,
             detectors: detectors::all(),
-            protected: Protected::read(mac),
+            protected,
+            places: places.with_all_paths(mac),
             repos: Repos::new(mac),
             outside: Memo::default(),
         }
@@ -157,7 +165,13 @@ impl<'a> Classifier<'a> {
         for entry in entries {
             let is_folder = entry.kind == EntryKind::Folder;
             let identity = entry.stat.filter(|_| is_folder);
-            let place = self.protected.enter(&folder.place, entry.name, identity);
+            // A location of a Cache Check has its whole path for a name, which
+            // also takes the place of `path` below.
+            let place = if Path::new(entry.name).is_absolute() {
+                self.protected.locate(Path::new(entry.name), self.mac)
+            } else {
+                self.protected.enter(&folder.place, entry.name, identity)
+            };
             let protection = self.protected.protection(&place);
             if let (Some(protection), false) = (protection, covered) {
                 self.reporter.protected(entry.id, protection);
@@ -254,8 +268,8 @@ impl<'a> Classifier<'a> {
         }
     }
 
-    fn detect(&self, path: &Path, kind: EntryKind) -> Option<Detection> {
-        let candidate = Candidate::new(path, kind);
+    pub(crate) fn detect(&self, path: &Path, kind: EntryKind) -> Option<Detection> {
+        let candidate = Candidate::new(path, kind).with_places(&self.places);
         self.detectors
             .iter()
             .find_map(|detector| detector.detect(&candidate))

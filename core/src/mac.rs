@@ -189,9 +189,20 @@ impl Mac {
 
     /// Whether looking at `path` can't end up waiting for a server.
     pub(crate) fn is_local(&self, path: &Path) -> bool {
-        let path = without_dots(path);
+        self.share(path).is_none()
+    }
+
+    /// Where the network share holding `path` is attached, if it is on one.
+    pub(crate) fn share(&self, path: &Path) -> Option<&Path> {
+        // Letter case makes no difference on most disks.
+        let lowercase = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+        let path = lowercase(&without_dots(path));
         let mut remote = self.mounts.iter().filter(|mount| !mount.local);
-        !remote.any(|mount| self.paths(&mount.path).any(|mount| path.starts_with(mount)))
+        let holding = remote.find(|mount| {
+            let mut mounts = self.paths(&mount.path);
+            mounts.any(|mount| path.starts_with(lowercase(&mount)))
+        });
+        holding.map(|mount| mount.path.as_path())
     }
 
     /// Whether scanning `path` covers the whole Mac.
@@ -269,7 +280,7 @@ impl Mac {
     }
 
     /// Every path that leads to `path`, itself included.
-    fn paths(&self, path: &Path) -> impl Iterator<Item = PathBuf> {
+    pub(crate) fn paths(&self, path: &Path) -> impl Iterator<Item = PathBuf> {
         let others = self.firmlinks.iter().filter_map(move |link| {
             let swap = |from: &Path, to: &Path| Some(to.join(path.strip_prefix(from).ok()?));
             swap(&link.system, &link.data).or_else(|| swap(&link.data, &link.system))
@@ -569,7 +580,7 @@ pub(crate) mod tests {
             pretend
         }
 
-        fn attach(&mut self, path: &str, source: &str, file_system: &str, local: bool) {
+        pub(crate) fn attach(&mut self, path: &str, source: &str, file_system: &str, local: bool) {
             // Joining an empty path would add a slash.
             let path = match path {
                 "" => self.root.clone(),
@@ -602,7 +613,7 @@ pub(crate) mod tests {
             fs::write(path, vec![1; MB]).unwrap();
         }
 
-        fn scan(&self, folder: &str) -> Scan {
+        pub(crate) fn scan(&self, folder: &str) -> Scan {
             let root = match folder {
                 "" => self.root.clone(),
                 folder => self.root.join(folder),
