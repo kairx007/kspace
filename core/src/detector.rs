@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fmt;
+use std::fs::{DirEntry, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::tree::EntryKind;
@@ -167,9 +169,40 @@ impl<'a> Candidate<'a> {
     pub fn has_file_inside(&self, name: &str) -> bool {
         self.kind == EntryKind::Folder && is_file(&self.path.join(name))
     }
+
+    /// Whether the candidate is a folder that directly holds something, and
+    /// only what `expected` accepts. What the Finder leaves doesn't count.
+    pub(crate) fn holds_only(&self, expected: impl Fn(&DirEntry) -> bool) -> bool {
+        let Ok(entries) = self.path.read_dir() else {
+            return false;
+        };
+        let mut found = false;
+        for entry in entries {
+            match entry {
+                Ok(entry) if entry.file_name() == ".DS_Store" => {}
+                Ok(entry) if expected(&entry) => found = true,
+                _ => return false,
+            }
+        }
+        found
+    }
 }
 
-fn is_file(path: &Path) -> bool {
+/// The start of a file that a tool leaves as a mark, which is never long.
+/// `None` if there is no such file, or it can't be read.
+pub(crate) fn read_mark(path: &Path) -> Option<Vec<u8>> {
+    const LIMIT: u64 = 64 * 1024;
+    if !is_file(path) {
+        return None;
+    }
+    let mut text = Vec::new();
+    let file = File::open(path).ok()?;
+    file.take(LIMIT).read_to_end(&mut text).ok()?;
+    Some(text)
+}
+
+/// Folders and symbolic links don't count.
+pub(crate) fn is_file(path: &Path) -> bool {
     path.symlink_metadata()
         .is_ok_and(|metadata| metadata.is_file())
 }

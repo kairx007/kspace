@@ -126,7 +126,7 @@ impl<'a> Classifier<'a> {
         } else if inside_item() {
             Role::InsideItem
         } else if let Some(detection) = detection {
-            self.item(EntryId::ROOT, detection, None)
+            self.item(EntryId::ROOT, &path, detection, None)
         } else {
             Role::Ordinary
         };
@@ -211,7 +211,7 @@ impl<'a> Classifier<'a> {
                     return Role::LeftAlone;
                 }
                 match self.detect(path, entry.kind) {
-                    Some(detection) => self.item(entry.id, detection, Some(folder)),
+                    Some(detection) => self.item(entry.id, path, detection, Some(folder)),
                     None => Role::Ordinary,
                 }
             }
@@ -219,10 +219,18 @@ impl<'a> Classifier<'a> {
     }
 
     /// Reports an item and ties it to its project.
-    fn item(&self, id: EntryId, mut detection: Detection, around: Option<&Arc<Folder>>) -> Role {
+    fn item(
+        &self,
+        id: EntryId,
+        path: &Path,
+        mut detection: Detection,
+        around: Option<&Arc<Folder>>,
+    ) -> Role {
         // Shared caches have no project, and are fine to clear in there.
-        if let Some(project) = &detection.project
-            && self.protected.is_software(project, self.mac)
+        // A project can have installed software in it, as a home folder does.
+        if detection.project.is_some()
+            && let Some(folder) = path.parent()
+            && self.protected.is_software(folder, self.mac)
         {
             detection = detection.into_careful();
         }
@@ -251,6 +259,8 @@ impl<'a> Classifier<'a> {
         self.detectors
             .iter()
             .find_map(|detector| detector.detect(&candidate))
+            // Unlike other software, Homebrew's isn't even listed as careful.
+            .filter(|_| !detectors::is_installed(path))
     }
 
     /// Call this once for each folder, after its entries have been classified.
