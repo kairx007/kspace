@@ -4,17 +4,24 @@
 //! caller polls [`Scan::update`] and reads the tree. Whatever produces results
 //! does so through a [`Reporter`], so sample data and the real disk look the
 //! same to the caller.
+//!
+//! A [`Detector`] recognises one kind of reclaimable item. What it finds is
+//! reported like everything else, and read with [`Scan::reclaimable`].
 
 mod cloud;
+mod detector;
 mod disk;
 mod mac;
 mod programs;
+mod reclaimable;
 mod reporter;
 pub mod sample;
 mod scan;
 mod tree;
 
+pub use detector::{Candidate, Category, Detection, Detector, Evidence, Level};
 pub use disk::{StartError, scan};
+pub use reclaimable::{Protection, Reclaimable};
 pub use reporter::{MacUsage, NewEntry, Reporter};
 pub use scan::{Cause, MacSummary, Progress, Scan, ScanState, SkippedDisk};
 pub use tree::{DiskKind, Entry, EntryId, EntryKind, Tree, Unreadable};

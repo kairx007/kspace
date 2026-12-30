@@ -2,12 +2,26 @@
 //! They behave like real ones: nothing shows until the caller takes in results.
 
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
-use crate::{Cause, DiskKind, EntryId, EntryKind, MacUsage, NewEntry, Reporter, Scan, Unreadable};
+use crate::{
+    Category, Cause, Detection, DiskKind, EntryId, EntryKind, Evidence, MacUsage, NewEntry,
+    Protection, Reporter, Scan, Unreadable,
+};
 
 const KB: u64 = 1_000;
 const MB: u64 = 1_000 * KB;
 const GB: u64 = 1_000 * MB;
+
+const HOUR: Duration = Duration::from_secs(60 * 60);
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+const JAVASCRIPT: Category = Category::new("JavaScript dependencies");
+const NEXT: Category = Category::new("Next.js build output");
+const RUST: Category = Category::new("Rust build output");
+const PYTHON: Category = Category::new("Python environments");
+const HOMEBREW: Category = Category::new("Homebrew downloads");
+const APP_CACHES: Category = Category::new("App caches");
 
 /// A finished scan of an ordinary folder, holding every kind of entry but
 /// skipped disks.
@@ -103,11 +117,59 @@ pub fn whole_mac() -> Scan {
     scan
 }
 
+/// The time that ages in the reclaimable samples are relative to. It never
+/// changes, so neither do the ages.
+pub fn now() -> SystemTime {
+    SystemTime::UNIX_EPOCH + 20_000 * DAY
+}
+
+/// A finished scan of a home folder with reclaimable items of several
+/// categories, last modified between two hours and 900 days before [`now`].
+/// Some have no project, some have no evidence, and one has no known age.
+pub fn reclaimable() -> Scan {
+    let (scan, reporter) = Scan::channel(Path::new("/sample/sam"), 0);
+    reporter.protected(EntryId::ROOT, Protection::Itself);
+    report(&reporter, EntryId::ROOT, home(End::Done));
+    reporter.folder_done(EntryId::ROOT);
+    reporter.finish(None);
+    scan
+}
+
+/// Like [`reclaimable`], but still inside `projects/engine/target`, whose age
+/// isn't known yet. Use the reporter to make more results arrive. The scan
+/// fails if the reporter is dropped.
+pub fn reclaimable_unfinished() -> (Scan, Reporter) {
+    let (scan, reporter) = Scan::channel(Path::new("/sample/sam"), 0);
+    reporter.protected(EntryId::ROOT, Protection::Itself);
+    report(&reporter, EntryId::ROOT, home(End::StillScanning));
+    (scan, reporter)
+}
+
 /// An entry with what is inside it and, for a folder, how its scan ended.
 struct Item {
     entry: NewEntry,
     inside: Vec<Item>,
     end: End,
+    protection: Option<Protection>,
+    detection: Option<Detection>,
+    modified: Option<SystemTime>,
+}
+
+impl Item {
+    fn detected(self, detection: Detection) -> Self {
+        Self {
+            detection: Some(detection),
+            ..self
+        }
+    }
+
+    /// Sets how long before [`now`] the item or its project was modified.
+    fn modified(self, age: Duration) -> Self {
+        Self {
+            modified: Some(now() - age),
+            ..self
+        }
+    }
 }
 
 enum End {
@@ -156,13 +218,106 @@ fn projects(engine: End) -> Vec<Item> {
                 size: 0,
                 cloud_only: true,
             },
-            inside: vec![],
-            end: End::Done,
+            ..file("demo.mov", 0)
         },
         entry("current", EntryKind::SymbolicLink, 0),
         entry("dev.sock", EntryKind::Other, 0),
         file("notes.txt", 8 * KB),
     ]
+}
+
+/// The contents of a home folder. `target` says how the scan of the engine
+/// project's build output ended.
+fn home(target: End) -> Vec<Item> {
+    let mut engine_target = folder_of("target", vec![file("engine", 5 * GB)]).detected(in_project(
+        "engine",
+        RUST,
+        "Cargo.toml",
+    ));
+    if matches!(target, End::Done) {
+        engine_target = engine_target.modified(3 * DAY);
+    }
+    engine_target.end = target;
+    vec![
+        Item {
+            protection: Some(Protection::Itself),
+            ..folder_of(
+                "Library",
+                vec![
+                    folder_of(
+                        "Caches",
+                        vec![
+                            folder_of(
+                                "Homebrew",
+                                vec![folder_of("downloads", vec![file("git.tar.gz", 2_100 * MB)])],
+                            )
+                            .detected(Detection::safe(HOMEBREW, Evidence::new("downloads")))
+                            .modified(45 * DAY),
+                            folder_of("com.example.player", vec![file("songs.db", 700 * MB)])
+                                .detected(Detection::careful(APP_CACHES, None)),
+                        ],
+                    ),
+                    Item {
+                        protection: Some(Protection::WithContents),
+                        ..folder_of("Keychains", vec![file("login.keychain-db", MB)])
+                    },
+                ],
+            )
+        },
+        folder_of(
+            "projects",
+            vec![
+                folder_of(
+                    "shop",
+                    vec![
+                        file("package.json", 4 * KB),
+                        folder_of("node_modules", vec![file("react.js", 1_200 * MB)])
+                            .detected(in_project("shop", JAVASCRIPT, "package.json"))
+                            .modified(2 * HOUR),
+                        folder_of(".next", vec![file("cache", 400 * MB)])
+                            .detected(in_project("shop", NEXT, "package.json"))
+                            .modified(2 * HOUR),
+                    ],
+                ),
+                folder_of("engine", vec![file("Cargo.toml", 4 * KB), engine_target]),
+                folder_of(
+                    "old-blog",
+                    vec![
+                        file("package.json", 4 * KB),
+                        folder_of("node_modules", vec![file("gatsby.js", 800 * MB)])
+                            .detected(in_project("old-blog", JAVASCRIPT, "package.json"))
+                            .modified(400 * DAY),
+                    ],
+                ),
+                folder_of(
+                    "notebooks",
+                    vec![
+                        file("pyproject.toml", 4 * KB),
+                        folder_of(".venv", vec![file("numpy.so", 600 * MB)])
+                            .detected(
+                                in_project("notebooks", PYTHON, "pyproject.toml").into_careful(),
+                            )
+                            .modified(30 * DAY),
+                    ],
+                ),
+                folder_of(
+                    "archive",
+                    vec![
+                        folder_of("target", vec![file("photos.zip", 3 * GB)])
+                            .detected(Detection::careful(RUST, None))
+                            .modified(900 * DAY),
+                    ],
+                ),
+            ],
+        ),
+        folder_of("Movies", vec![file("holiday.mov", 8 * GB)]),
+    ]
+}
+
+/// A safe item directly inside a folder of `projects`.
+fn in_project(project: &str, category: Category, evidence: &'static str) -> Detection {
+    Detection::safe(category, Evidence::new(evidence))
+        .in_project(Path::new("/sample/sam/projects").join(project))
 }
 
 fn entry(name: &str, kind: EntryKind, size: u64) -> Item {
@@ -175,6 +330,9 @@ fn entry(name: &str, kind: EntryKind, size: u64) -> Item {
         },
         inside: vec![],
         end: End::Done,
+        protection: None,
+        detection: None,
+        modified: None,
     }
 }
 
@@ -200,6 +358,15 @@ fn report(reporter: &Reporter, folder: EntryId, items: Vec<Item>) {
     let entries = items.iter().map(|item| item.entry.clone()).collect();
     let ids = reporter.entries(folder, entries);
     for (id, item) in ids.into_iter().zip(items) {
+        if let Some(protection) = item.protection {
+            reporter.protected(id, protection);
+        }
+        if let Some(detection) = item.detection {
+            reporter.detected(id, detection);
+        }
+        if let Some(time) = item.modified {
+            reporter.modified(id, time);
+        }
         if item.entry.kind != EntryKind::Folder {
             continue;
         }

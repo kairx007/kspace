@@ -4,6 +4,8 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::detector::Level;
+use crate::reclaimable::{Levels, Reclaimable};
 use crate::reporter::{MacUsage, Queue, Report, Reporter};
 use crate::tree::{DiskKind, EntryId, EntryKind, Tree, Unreadable};
 
@@ -18,6 +20,7 @@ const UPDATE_BUDGET: Duration = Duration::from_millis(8);
 #[derive(Debug)]
 pub struct Scan {
     tree: Tree,
+    levels: Levels,
     state: ScanState,
     usage: Option<MacUsage>,
     skipped_disks: Vec<(EntryId, DiskKind)>,
@@ -101,6 +104,7 @@ impl Scan {
         let cancelled = Arc::new(AtomicBool::new(false));
         let scan = Self {
             tree: Tree::new(path, size),
+            levels: Levels::default(),
             state: ScanState::Running,
             usage: None,
             skipped_disks: Vec::new(),
@@ -161,6 +165,19 @@ impl Scan {
 
     pub fn tree(&self) -> &Tree {
         &self.tree
+    }
+
+    /// The reclaimable items found so far, in the order their entries were
+    /// found. None is inside another, so their sizes can be added up.
+    pub fn reclaimable(&self) -> impl Iterator<Item = Reclaimable<'_>> {
+        self.levels.items(&self.tree)
+    }
+
+    /// The level of any entry, reclaimable or not. What is inside a safe item
+    /// is careful, as only the item as a whole is known to be safe. `id` must
+    /// come from this scan.
+    pub fn level(&self, id: EntryId) -> Level {
+        self.levels.level(&self.tree, id)
     }
 
     pub fn progress(&self) -> Progress {
@@ -233,6 +250,9 @@ impl Scan {
                 }
             }
             Report::Done(folder) => self.tree.end(folder),
+            Report::Protected(id, protection) => self.levels.protect(&self.tree, id, protection),
+            Report::Detected(id, detection) => self.levels.detect(&self.tree, id, detection),
+            Report::Modified(id, time) => self.levels.modify(id, time),
             Report::Finished(usage) => {
                 debug_assert!(self.tree.root().finished, "finished with folders left");
                 self.usage = usage;
