@@ -2,6 +2,10 @@
 //! data and real scans need no different code.
 
 mod browser;
+mod footer;
+mod pace;
+mod status;
+mod summary;
 mod text;
 
 use std::sync::{Arc, Mutex};
@@ -13,6 +17,7 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::browser::Browser;
+use crate::summary::Summary;
 
 /// How long to wait for a key before looking for new results.
 const TICK: Duration = Duration::from_millis(50);
@@ -20,6 +25,8 @@ const TICK: Duration = Duration::from_millis(50);
 pub struct App {
     scan: Scan,
     browser: Browser,
+    /// Shown instead of the browser while it is open.
+    summary: Option<Summary>,
     should_quit: bool,
 }
 
@@ -28,6 +35,7 @@ impl App {
         Self {
             browser: Browser::new(scan.tree()),
             scan,
+            summary: None,
             should_quit: false,
         }
     }
@@ -35,21 +43,34 @@ impl App {
     /// Takes in new results and tells whether there were any.
     pub fn update(&mut self) -> bool {
         let changed = self.scan.update();
-        if changed {
-            self.browser.refresh(self.scan.tree());
+        self.browser.refresh(&self.scan, changed);
+        if let Some(summary) = &mut self.summary {
+            summary.refresh(&self.scan, changed);
         }
         changed
     }
 
     pub fn press(&mut self, key: KeyEvent) {
-        let tree = self.scan.tree();
-        match key.code {
-            KeyCode::Char('q') => self.should_quit = true,
-            KeyCode::Down | KeyCode::Char('j') => self.browser.select_next(),
-            KeyCode::Up | KeyCode::Char('k') => self.browser.select_previous(),
-            KeyCode::Right | KeyCode::Enter | KeyCode::Char('l') => self.browser.open(tree),
-            KeyCode::Left | KeyCode::Char('h') => self.browser.go_up(tree),
-            _ => {}
+        use KeyCode::{Char, Down, Enter, Esc, Left, Right, Up};
+        if key.code == Char('q') {
+            self.should_quit = true;
+        } else if let Some(summary) = &mut self.summary {
+            match key.code {
+                Down | Char('j') => summary.scroll_down(),
+                Up | Char('k') => summary.scroll_up(),
+                Char('s') | Esc | Left | Char('h') => self.summary = None,
+                _ => {}
+            }
+        } else {
+            let tree = self.scan.tree();
+            match key.code {
+                Down | Char('j') => self.browser.select_next(),
+                Up | Char('k') => self.browser.select_previous(),
+                Right | Enter | Char('l') => self.browser.open(tree),
+                Left | Char('h') => self.browser.go_up(tree),
+                Char('s') => self.summary = Some(Summary::new(&self.scan)),
+                _ => {}
+            }
         }
     }
 
@@ -58,7 +79,10 @@ impl App {
     }
 
     pub fn draw(&mut self, frame: &mut Frame) {
-        self.browser.draw(self.scan.tree(), frame);
+        match &mut self.summary {
+            Some(summary) => summary.draw(&self.scan, frame),
+            None => self.browser.draw(&self.scan, frame),
+        }
     }
 }
 

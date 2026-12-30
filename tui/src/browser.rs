@@ -2,20 +2,34 @@
 
 use std::cmp::Reverse;
 
-use kspace_core::{Entry, EntryId, EntryKind, Tree};
+use kspace_core::{Entry, EntryId, EntryKind, Scan, ScanState, Tree, Unreadable};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Stylize;
-use ratatui::text::Line;
+use ratatui::text::{Line, Text};
 
+use crate::footer;
+use crate::pace::Pace;
+use crate::status;
 use crate::text::{self, keep_end, keep_start, printable};
 
-const KEYS: &str = "↑↓ move  → open  ← up  q quit";
+const KEYS: &str = "↑↓ move  → open  ← up  s summary  q quit";
 
 /// Narrower windows leave out the size, to keep room for the name.
 const SIZE_MIN_WIDTH: u16 = 18;
 /// Narrower windows leave out the bar too.
 const BAR_MIN_WIDTH: u16 = 30;
+/// Fits any size with a mark for being too low.
+const TOTAL_MIN_WIDTH: u16 = 9;
+/// Lower windows leave out the line about the whole scan.
+const PROGRESS_MIN_HEIGHT: u16 = 4;
+/// How much of the list a message about the folder has to leave.
+const LIST_MIN_HEIGHT: u16 = 4;
+/// A note about an entry is left out if it leaves less than this for the name.
+const NAME_MIN_WIDTH: u16 = 10;
+
+/// Sorting this many entries takes about a millisecond at most.
+const QUICK_TO_SORT: usize = 10_000;
 
 pub(crate) struct Browser {
     folder: EntryId,
@@ -27,6 +41,7 @@ pub(crate) struct Browser {
     top: usize,
     /// Whether `rows` can still change.
     finished: bool,
+    sorting: Pace,
 }
 
 impl Browser {
@@ -37,16 +52,25 @@ impl Browser {
             selected: None,
             top: 0,
             finished: false,
+            sorting: Pace::new(),
         };
         browser.reload(tree);
         browser
     }
 
-    /// Takes in a changed tree. Sorting a big folder is slow, so call this
-    /// only when something did change. A change deep inside counts too, because
-    /// it changes the size of a row here.
-    pub(crate) fn refresh(&mut self, tree: &Tree) {
-        if !self.finished {
+    /// Takes in new results. Call this after every update, with whether it
+    /// changed anything: a big folder is sorted now and then while its scan
+    /// runs, so the last results may be sorted in later.
+    ///
+    /// A change deep inside counts too, because it changes the size of a row.
+    pub(crate) fn refresh(&mut self, scan: &Scan, changed: bool) {
+        if self.finished {
+            return;
+        }
+        let tree = scan.tree();
+        let ended = tree.entry(self.folder).finished || scan.state() != ScanState::Running;
+        let quick = self.rows.len() <= QUICK_TO_SORT;
+        if self.sorting.is_due(changed, ended || quick) {
             self.reload(tree);
         }
     }
@@ -77,32 +101,42 @@ impl Browser {
 
     /// Draws the path at the top, the total at the bottom and the entries in
     /// between. A single row holds both the path and the total.
-    pub(crate) fn draw(&mut self, tree: &Tree, frame: &mut Frame) {
+    pub(crate) fn draw(&mut self, scan: &Scan, frame: &mut Frame) {
         let area = frame.area();
         if area.is_empty() {
             return;
         }
-        let [path, list, total] = Layout::vertical([
+        let folder = scan.tree().entry(self.folder);
+        if area.height == 1 {
+            // Where both don't fit, the total matters more.
+            let max = (area.width / 3).max(TOTAL_MIN_WIDTH).min(area.width);
+            let total = status::total(&folder, scan.state(), max);
+            let [path, right] = Layout::horizontal([
+                Constraint::Fill(1),
+                Constraint::Length(text::width(&total) as u16),
+            ])
+            .areas(area);
+            let path = Rect {
+                width: path.width.saturating_sub(1),
+                ..path
+            };
+            self.draw_path(scan.tree(), frame, path);
+            frame.render_widget(Line::from(total), right);
+            return;
+        }
+        let [path, list, progress, bottom] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Fill(1),
-            Constraint::Length(u16::from(area.height > 1)),
+            Constraint::Length(u16::from(area.height >= PROGRESS_MIN_HEIGHT)),
+            Constraint::Length(1),
         ])
         .areas(area);
-        if total.is_empty() {
-            let size = keep_start(&text::size(tree.entry(self.folder).size), path.width);
-            let [path, _, total] = Layout::horizontal([
-                Constraint::Fill(1),
-                Constraint::Length(1),
-                Constraint::Length(text::width(&size) as u16),
-            ])
-            .areas(path);
-            self.draw_path(tree, frame, path);
-            frame.render_widget(size, total);
-        } else {
-            self.draw_path(tree, frame, path);
-            self.draw_list(tree, frame, list);
-            self.draw_footer(tree, frame, total);
-        }
+        self.draw_path(scan.tree(), frame, path);
+        self.draw_list(scan, frame, list);
+        let line = keep_start(&status::scan(scan), progress.width);
+        frame.render_widget(Line::from(line), progress);
+        let total = status::total(&folder, scan.state(), bottom.width);
+        footer::draw(&total, KEYS, frame, bottom);
     }
 
     fn draw_path(&self, tree: &Tree, frame: &mut Frame, area: Rect) {
@@ -110,29 +144,35 @@ impl Browser {
         frame.render_widget(keep_end(&path, area.width).bold(), area);
     }
 
-    fn draw_footer(&self, tree: &Tree, frame: &mut Frame, area: Rect) {
-        let size = text::size(tree.entry(self.folder).size);
-        let label = "Total ";
-        let total = if label.len() + size.len() <= area.width.into() {
-            format!("{label}{size}")
-        } else {
-            size
-        };
-        frame.render_widget(total.as_str().bold(), area);
-        if text::width(&total) + 2 + text::width(KEYS) <= area.width.into() {
-            frame.render_widget(Line::from(KEYS).right_aligned().dim(), area);
-        }
-    }
-
     /// Draws the rows that fit. A folder can hold hundreds of thousands of
     /// entries, so nothing here formats the others.
-    fn draw_list(&mut self, tree: &Tree, frame: &mut Frame, area: Rect) {
+    fn draw_list(&mut self, scan: &Scan, frame: &mut Frame, area: Rect) {
         if area.is_empty() {
             return;
         }
+        let tree = scan.tree();
+        let folder = tree.entry(self.folder);
+        let mut area = area;
+        // A folder can also be blocked after some of its entries were read.
+        let blocked = folder.unreadable == Some(Unreadable::PrivacyProtection);
+        if self.rows.is_empty() || blocked {
+            let message = status::nothing_to_list(&folder, scan.state());
+            let lines = message.iter().flat_map(|line| text::wrap(line, area.width));
+            let lines: Vec<_> = lines.map(Line::from).collect();
+            let height = lines.len() as u16;
+            if self.rows.is_empty() {
+                frame.render_widget(Text::from(lines), area);
+                return;
+            }
+            // The entries matter more when there isn't room for both.
+            if height + LIST_MIN_HEIGHT <= area.height {
+                let [list, message] =
+                    Layout::vertical([Constraint::Fill(1), Constraint::Length(height)]).areas(area);
+                frame.render_widget(Text::from(lines), message);
+                area = list;
+            }
+        }
         let Some(selected) = self.selected_index() else {
-            let message = nothing_to_list(&tree.entry(self.folder));
-            frame.render_widget(keep_start(message, area.width).dim(), area);
             return;
         };
         let height = usize::from(area.height);
@@ -140,15 +180,14 @@ impl Browser {
         let lowest = (selected + 1).saturating_sub(height);
         self.top = self.top.clamp(lowest, selected).min(first_full);
 
-        let total = tree.entry(self.folder).size;
         for (area, &id) in area.rows().zip(&self.rows[self.top..]) {
-            let line = row(
-                &tree.entry(id),
-                total,
-                self.selected == Some(id),
-                area.width,
-            );
+            let line = row(&tree.entry(id), folder.size, scan.state(), area.width);
+            let selected = self.selected == Some(id);
+            let line = if selected { line.reversed() } else { line };
             frame.render_widget(line, area);
+            if selected {
+                frame.render_widget(">".reversed(), area);
+            }
         }
     }
 
@@ -167,6 +206,8 @@ impl Browser {
         self.rows.extend(entries.iter().map(|entry| entry.id));
         self.selected = self.selected.or(self.rows.first().copied());
         self.finished = tree.entry(self.folder).finished;
+        // Counts from the end of the sort, and covers sorts nobody asked for.
+        self.sorting.done();
     }
 
     fn selected_index(&self) -> Option<usize> {
@@ -181,10 +222,11 @@ impl Browser {
     }
 }
 
-/// One entry as a line. The name comes last, so that a terminal which draws
-/// some character wider than expected can't push anything else out of place.
-fn row(entry: &Entry, total: u64, selected: bool, width: u16) -> Line<'static> {
-    let mut start = if selected { "> " } else { "  " }.to_owned();
+/// One entry as a line, with its first column free. The name comes after
+/// everything that lines up, so that a terminal which draws some character
+/// wider than expected can't push that out of place.
+fn row(entry: &Entry, total: u64, state: ScanState, width: u16) -> Line<'static> {
+    let mut start = format!(" {}", status::mark(entry, state));
     if width >= SIZE_MIN_WIDTH {
         start += &format!("{:>8} ", text::size(entry.size));
     }
@@ -197,21 +239,18 @@ fn row(entry: &Entry, total: u64, selected: bool, width: u16) -> Line<'static> {
     } else {
         ""
     };
-    let used = text::width(&start) + slash.len();
-    let left = width.saturating_sub(used as u16);
-    let name = keep_start(&printable(entry.name), left);
-    let line = Line::from(start + &name + slash);
-    if selected { line.reversed() } else { line }
-}
-
-fn nothing_to_list(folder: &Entry) -> &'static str {
-    if folder.unreadable.is_some() {
-        "This folder couldn't be read"
-    } else if !folder.finished {
-        "Nothing found yet"
-    } else if folder.cloud_only {
-        "This folder is only in the cloud"
-    } else {
-        "This folder is empty"
+    let mut left = width.saturating_sub((text::width(&start) + slash.len()) as u16);
+    let mut note = status::note(entry, state);
+    if !note.is_empty() {
+        note.insert_str(0, "  ");
+        let without_note = left.saturating_sub(text::width(&note) as u16);
+        let name_width = text::width(&printable(entry.name)).min(NAME_MIN_WIDTH.into());
+        if usize::from(without_note) >= name_width {
+            left = without_note;
+        } else {
+            note.clear();
+        }
     }
+    let name = keep_start(&printable(entry.name), left);
+    Line::from(start + &name + slash + &note)
 }
