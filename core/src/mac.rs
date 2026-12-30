@@ -6,7 +6,7 @@
 //! "firmlinks" make folders such as `/Users` appear in both. The remaining
 //! volumes belong to macOS itself.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, OsStr, OsString, c_char};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,7 @@ const DISKUTIL: &str = "/usr/sbin/diskutil";
 
 /// Holds the Data volume and the volumes macOS keeps for itself.
 const SYSTEM_VOLUMES: &str = "System/Volumes";
+const DATA_VOLUME: &str = "System/Volumes/Data";
 
 #[derive(Debug)]
 pub(crate) struct Mac {
@@ -46,6 +47,37 @@ struct Mount {
     file_system: String,
     /// False for network shares.
     local: bool,
+}
+
+/// The parts of a device name that say what shares what.
+struct Device<'a> {
+    /// What shares free space: the container, `disk3`, for the APFS volume
+    /// `/dev/disk3s1`. Anything but APFS shares none.
+    disk: &'a str,
+    /// Without the snapshot, if any: `disk3s1` for `/dev/disk3s1s1`.
+    volume: &'a str,
+}
+
+impl Mount {
+    /// `None` for anything but a disk.
+    fn device(&self) -> Option<Device<'_>> {
+        let name = self.source.strip_prefix("/dev/")?;
+        let slices = name.strip_prefix("disk")?;
+        if self.file_system != "apfs" {
+            return Some(Device {
+                disk: name,
+                volume: name,
+            });
+        }
+        // The lengths of `disk3` and `disk3s1`, which end where an `s` starts.
+        let mut ends = slices.match_indices('s').map(|(at, _)| "disk".len() + at);
+        let disk = ends.next().unwrap_or(name.len());
+        let volume = ends.next().unwrap_or(name.len());
+        Some(Device {
+            disk: &name[..disk],
+            volume: &name[..volume],
+        })
+    }
 }
 
 /// One folder on the Data volume that has a second path on the system volume.
@@ -73,14 +105,29 @@ pub(crate) enum Boundary {
 #[derive(Debug, Default)]
 pub(crate) struct Boundaries {
     by_folder: HashMap<PathBuf, HashMap<OsString, Boundary>>,
-    /// Devices whose contents the scan covers.
-    scanned: Vec<String>,
+    /// The volumes the scan covers, such as `disk3s5`.
+    volumes: Vec<String>,
+    /// The device numbers of those volumes.
+    devices: HashSet<i32>,
 }
 
 impl Boundaries {
     /// The boundaries directly inside `folder`, by name.
     pub(crate) fn inside(&self, folder: &Path) -> Option<&HashMap<OsString, Boundary>> {
         self.by_folder.get(folder)
+    }
+
+    /// Whether a folder with this device number is on a volume the scan covers.
+    /// If not, its disk was attached after the scan started.
+    pub(crate) fn covers(&self, device: i32) -> bool {
+        self.devices.contains(&device)
+    }
+
+    fn enter(&mut self, mount: &Mount) {
+        self.volumes
+            .extend(mount.device().map(|device| device.volume.into()));
+        self.devices
+            .extend(rustix::fs::lstat(&mount.path).map(|stat| stat.st_dev));
     }
 
     fn insert(&mut self, path: &Path, boundary: Boundary) {
@@ -98,7 +145,7 @@ impl Mac {
     /// disk, so a disk or share that doesn't answer can't hold it up.
     pub(crate) fn read() -> io::Result<Self> {
         let root = PathBuf::from("/");
-        let data = root.join(SYSTEM_VOLUMES).join("Data");
+        let data = root.join(DATA_VOLUME);
         // Without this list the Data volume is left out, not counted twice.
         let list = fs::read_to_string("/usr/share/firmlinks").unwrap_or_default();
         let mut firmlinks = parse_firmlinks(&list, &data);
@@ -135,20 +182,24 @@ impl Mac {
     /// sharing its container, apart from those macOS keeps for itself.
     pub(crate) fn boundaries(&self, root: &Path) -> Boundaries {
         let mut boundaries = Boundaries::default();
-        let home = self
+        boundaries
+            .devices
+            .extend(rustix::fs::lstat(root).map(|stat| stat.st_dev));
+        let holding = self
             .mounts
             .iter()
             .filter(|mount| self.paths(&mount.path).any(|path| root.starts_with(path)))
             // Of several at one path, the last hides the others.
             .max_by_key(|mount| mount.path.components().count());
-        if let Some(home) = home {
-            boundaries.scanned.push(home.source.clone());
+        if let Some(holding) = holding {
+            boundaries.enter(holding);
         }
-        let container = home.and_then(|mount| container(&mount.source));
+        let disk = holding.and_then(Mount::device).map(|device| device.disk);
         for mount in &self.mounts {
-            let boundary = self.boundary(mount, container);
-            if boundary == Boundary::Enter {
-                boundaries.scanned.push(mount.source.clone());
+            let boundary = self.boundary(mount, disk, &boundaries.volumes);
+            // Firmlinks lead to the Data volume even when they aren't known.
+            if boundary == Boundary::Enter || mount.path == self.root.join(DATA_VOLUME) {
+                boundaries.enter(mount);
             }
             for path in self.paths(&mount.path) {
                 boundaries.insert(&path, boundary.clone());
@@ -162,22 +213,27 @@ impl Mac {
         boundaries
     }
 
-    fn boundary(&self, mount: &Mount, scanned: Option<&str>) -> Boundary {
-        let system_volumes = self.root.join(SYSTEM_VOLUMES);
-        let for_macos = mount.path.parent() == Some(&system_volumes)
-            && (mount.path != system_volumes.join("Data") || self.firmlinks.is_empty());
+    /// Decides about one mount, given the disk being scanned and the volumes
+    /// already part of the scan.
+    fn boundary(&self, mount: &Mount, disk: Option<&str>, volumes: &[String]) -> Boundary {
         if matches!(mount.file_system.as_str(), "autofs" | "devfs") {
             return Boundary::Empty;
         }
         if !mount.local {
             return Boundary::Skip(DiskKind::Network);
         }
-        match container(&mount.source) {
+        let is_data = mount.path == self.root.join(DATA_VOLUME);
+        let for_macos = mount.path.parent() == Some(&self.root.join(SYSTEM_VOLUMES))
+            && (!is_data || self.firmlinks.is_empty());
+        match mount.device() {
             _ if for_macos => Boundary::Skip(DiskKind::Other),
             // An attached snapshot, say, which repeats what is on its volume.
             None => Boundary::Skip(DiskKind::Other),
-            same if same == scanned => Boundary::Enter,
-            Some(_) => Boundary::SkipDevice(mount.source.clone()),
+            Some(device) if disk != Some(device.disk) => Boundary::SkipDevice(mount.source.clone()),
+            Some(device) if volumes.iter().any(|volume| volume == device.volume) => {
+                Boundary::Skip(DiskKind::Other)
+            }
+            Some(_) => Boundary::Enter,
         }
     }
 
@@ -235,8 +291,8 @@ impl Mac {
     ///
     /// Volumes in a container share its free space, so macOS's figures for a
     /// single volume don't add up to the disk. "Used" is therefore everything
-    /// in the container that isn't free, whichever volume it is on. Volumes
-    /// that weren't scanned are part of it, and so are causes.
+    /// in the container that isn't free, whichever volume it is on. The volumes
+    /// macOS keeps for itself are part of it, so those not scanned are causes.
     pub(crate) fn usage(&self, boundaries: &Boundaries) -> io::Result<MacUsage> {
         let space = rustix::fs::statfs(&self.root)?;
         let mut causes = Vec::new();
@@ -252,7 +308,7 @@ impl Mac {
     /// Snapshots of the Data volume. The system volume is itself a snapshot,
     /// and its contents have been found.
     fn snapshots(&self) -> Option<Cause> {
-        let data = self.root.join(SYSTEM_VOLUMES).join("Data");
+        let data = self.root.join(DATA_VOLUME);
         let device = &self.mounts.iter().find(|mount| mount.path == data)?.source;
         let list = self
             .diskutil(&["apfs", "listSnapshots", "-plist", device])
@@ -263,11 +319,12 @@ impl Mac {
         })
     }
 
-    /// The volumes that share the startup disk but weren't scanned.
+    /// The volumes macOS keeps for itself on the startup disk, if they weren't
+    /// scanned.
     fn other_volumes(&self, boundaries: &Boundaries) -> Option<Vec<Cause>> {
         let system = self.mounts.iter().find(|mount| mount.path == self.root)?;
         let list = self
-            .diskutil(&["apfs", "list", "-plist", container(&system.source)?])
+            .diskutil(&["apfs", "list", "-plist", system.device()?.disk])
             .ok()?;
         let containers = list.as_dictionary()?.get("Containers")?.as_array()?;
         let volumes = containers.first()?.as_dictionary()?.get("Volumes")?;
@@ -275,14 +332,10 @@ impl Mac {
             let volume = volume.as_dictionary()?;
             let device = volume.get("DeviceIdentifier")?.as_string()?;
             let size = volume.get("CapacityInUse")?.as_unsigned_integer()?;
-            let scanned = boundaries.scanned.iter().any(|source| {
-                // `/` is a snapshot, such as disk3s1s1 of the volume disk3s1.
-                source
-                    .strip_prefix("/dev/")
-                    .and_then(|source| source.strip_prefix(device))
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('s'))
-            });
-            (!scanned && size > 0).then_some(Cause::SystemVolume {
+            // Volumes without a role are the user's own.
+            let for_macos = !volume.get("Roles")?.as_array()?.is_empty();
+            let scanned = boundaries.volumes.iter().any(|scanned| scanned == device);
+            (for_macos && !scanned && size > 0).then_some(Cause::SystemVolume {
                 name: volume.get("Name")?.as_string()?.into(),
                 size,
             })
@@ -294,15 +347,6 @@ impl Mac {
         let printed = self.programs.run(DISKUTIL, arguments)?;
         Value::from_reader_xml(printed.as_slice()).map_err(io::Error::other)
     }
-}
-
-/// The disk a device belongs to, which for APFS is its container: `disk3` for
-/// `/dev/disk3s1s1`. `None` for anything but a disk.
-fn container(source: &str) -> Option<&str> {
-    let device = source.strip_prefix("/dev/")?;
-    let number = device.strip_prefix("disk")?;
-    let digits = number.bytes().take_while(u8::is_ascii_digit).count();
-    (digits > 0).then(|| &device[.."disk".len() + digits])
 }
 
 /// Reads lines such as `/Users`, a tab and `Users`, the second being relative
@@ -410,14 +454,19 @@ pub(crate) mod tests {
     }
 
     /// Shaped like the answer of `diskutil apfs list` for the startup disk.
-    fn volumes(volumes: &[(&str, &str, u64)]) -> String {
+    fn volumes(volumes: &[(&str, &str, &str, u64)]) -> String {
         let volumes: String = volumes
             .iter()
-            .map(|(device, name, size)| {
+            .map(|(device, name, role, size)| {
+                let role = match *role {
+                    "" => String::new(),
+                    role => format!("<string>{role}</string>"),
+                };
                 format!(
                     "<dict><key>CapacityInUse</key><integer>{size}</integer>\
                      <key>DeviceIdentifier</key><string>{device}</string>\
-                     <key>Name</key><string>{name}</string></dict>"
+                     <key>Name</key><string>{name}</string>\
+                     <key>Roles</key><array>{role}</array></dict>"
                 )
             })
             .collect();
@@ -684,14 +733,16 @@ pub(crate) mod tests {
             (
                 "/usr/sbin/diskutil apfs list -plist disk3",
                 volumes(&[
-                    ("disk3s1", "Macintosh HD", 13),
-                    ("disk3s2", "Preboot", 9),
-                    ("disk3s3", "Recovery", 2),
-                    ("disk3s4", "Empty", 0),
-                    ("disk3s5", "Data", 198),
+                    ("disk3s1", "Macintosh HD", "System", 13),
+                    ("disk3s2", "Preboot", "Preboot", 9),
+                    ("disk3s3", "Recovery", "Recovery", 2),
+                    ("disk3s4", "Empty", "Update", 0),
+                    ("disk3s5", "Data", "Data", 198),
                     // Its device starts like that of Preboot.
-                    ("disk3s20", "Nix Store", 7),
-                    ("disk3s6", "VM", 1),
+                    ("disk3s20", "Nix Store", "", 7),
+                    ("disk3s6", "VM", "VM", 1),
+                    // Someone's own volume, not attached.
+                    ("disk3s8", "Archive", "", 5),
                 ]),
             ),
             (
@@ -754,7 +805,10 @@ pub(crate) mod tests {
 
     #[test]
     fn without_a_list_of_firmlinks_nothing_is_counted_twice() {
-        let mut pretend = Pretend::new(vec![]);
+        let mut pretend = Pretend::new(vec![(
+            "/usr/sbin/diskutil apfs list -plist disk3",
+            volumes(&[("disk3s5", "Data", "Data", 198)]),
+        )]);
         pretend.mac.firmlinks.clear();
 
         let scan = pretend.scan("");
@@ -764,6 +818,47 @@ pub(crate) mod tests {
             skipped(&scan, &pretend.root),
             [("System/Volumes/Data".to_owned(), DiskKind::Other)]
         );
+        // Most of it was found through the firmlinks, even so.
+        assert_eq!(scan.summary().unwrap().causes, []);
+    }
+
+    #[test]
+    fn a_volume_attached_twice_is_counted_once() {
+        let mut pretend = Pretend::new(vec![]);
+        for (path, source) in [
+            ("Volumes/live", "/dev/disk3s1"),
+            ("Volumes/snapshot", "/dev/disk3s5s1"),
+        ] {
+            pretend.attach(path, source, "apfs", true);
+            pretend.write(&format!("{path}/inside"));
+        }
+
+        let scan = pretend.scan("");
+
+        assert_eq!(megabytes(scan.tree().root()), 5);
+        assert_eq!(scan.skipped_disks().len(), 2);
+    }
+
+    #[test]
+    fn partitions_without_shared_space_are_separate_disks() {
+        let mut pretend = Pretend::new(vec![]);
+        pretend.attach("Volumes/One", "/dev/disk7s1", "exfat", true);
+        pretend.attach("Volumes/One/Two", "/dev/disk7s2", "exfat", true);
+
+        let scan = pretend.scan("Volumes/One");
+
+        assert_eq!(scan.skipped_disks().len(), 1);
+    }
+
+    #[test]
+    fn a_disk_attached_during_the_scan_is_not_part_of_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let boundaries = bare(temp.path()).boundaries(temp.path());
+        let device = |path: &Path| rustix::fs::lstat(path).unwrap().st_dev;
+
+        assert!(boundaries.covers(device(temp.path())));
+        // Always attached, so it can stand in for a disk no one expected.
+        assert!(!boundaries.covers(device(Path::new("/dev"))));
     }
 
     #[test]
@@ -799,7 +894,7 @@ pub(crate) mod tests {
         let mac = Mac::read().unwrap();
 
         let startup = mac.mounts.iter().find(|m| m.path == Path::new("/"));
-        assert!(container(&startup.unwrap().source).is_some());
+        assert!(startup.unwrap().device().is_some());
         assert!(startup.unwrap().local);
         let users = mac
             .firmlinks

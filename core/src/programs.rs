@@ -5,7 +5,7 @@ use std::io::{self, Read};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::channel;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) trait Programs: Debug + Send + Sync {
     /// Runs a program to its end and returns what it printed. Anything but
@@ -35,22 +35,29 @@ impl Programs for RealPrograms {
             // Fails if the time is already up.
             let _ = sender.send(result);
         });
-        let Ok(printed) = receiver.recv_timeout(self.limit) else {
-            child.kill()?;
-            child.wait()?;
-            return Err(io::ErrorKind::TimedOut.into());
+        let deadline = Instant::now() + self.limit;
+        let printed = receiver.recv_timeout(self.limit);
+        // It normally ends as soon as it stops printing, but needn't.
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill()?;
+                child.wait()?;
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            thread::sleep(Duration::from_millis(1));
         };
-        if !child.wait()?.success() {
+        if !status.success() {
             return Err(io::Error::other(format!("{program} failed")));
         }
-        printed
+        printed.map_err(io::Error::other)?
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use super::*;
 
     #[test]
@@ -64,6 +71,19 @@ mod tests {
 
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_program_that_only_stops_printing_is_stopped_too() {
+        let programs = RealPrograms {
+            limit: Duration::from_millis(100),
+        };
+
+        let error = programs
+            .run("/bin/sh", &["-c", "exec >&-; exec sleep 60"])
+            .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]
