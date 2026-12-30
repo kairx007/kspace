@@ -120,6 +120,11 @@ impl CheckReporter {
         let _ = self.sender.send((index, result));
     }
 
+    /// What becomes true once nobody wants the results any more.
+    pub(super) fn cancelled(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+
     /// Whether to stop, because nobody wants the results any more.
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)

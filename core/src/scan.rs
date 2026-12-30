@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::detector::Level;
 use crate::item::{Identity, ScannedItem};
@@ -29,6 +29,7 @@ pub struct Scan {
     unreadable: Vec<(Unreadable, u64)>,
     receiver: Option<Receiver<Report>>,
     cancelled: Arc<AtomicBool>,
+    started: SystemTime,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,8 +102,16 @@ impl Scan {
     /// Creates a running scan of the folder at `path`, and the reporter that
     /// feeds it. `size` is the space the folder itself occupies.
     pub fn channel(path: &Path, size: u64) -> (Self, Reporter) {
+        Self::cancelled_by(path, size, Arc::default())
+    }
+
+    /// Like [`channel`](Self::channel), but `cancelled` stops it too.
+    pub(crate) fn cancelled_by(
+        path: &Path,
+        size: u64,
+        cancelled: Arc<AtomicBool>,
+    ) -> (Self, Reporter) {
         let (sender, receiver) = channel();
-        let cancelled = Arc::new(AtomicBool::new(false));
         let scan = Self {
             tree: Tree::new(path, size),
             levels: Levels::default(),
@@ -112,6 +121,7 @@ impl Scan {
             unreadable: Vec::new(),
             receiver: Some(receiver),
             cancelled: Arc::clone(&cancelled),
+            started: SystemTime::now(),
         };
         let reporter = Reporter {
             queue: Arc::new(Mutex::new(Queue { next_id: 1, sender })),
@@ -237,6 +247,17 @@ impl Scan {
                 kind,
             })
             .collect()
+    }
+
+    /// When the scan began to look at the disk.
+    pub(crate) fn started(&self) -> SystemTime {
+        self.started
+    }
+
+    /// The first entry found that kspace must never delete, the scanned folder
+    /// included.
+    pub(crate) fn any_protected(&self) -> Option<EntryId> {
+        self.levels.any_protected()
     }
 
     /// Says which folder the scanned one is. Without this it can't be deleted.

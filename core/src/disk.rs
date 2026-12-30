@@ -82,6 +82,27 @@ pub(crate) fn scan_on(
     Ok(scan)
 }
 
+/// Classifies an item without looking at what is inside, apart from what tells
+/// what it is. The result is a finished scan with nothing but the item. The
+/// current thread must have downloads forbidden.
+pub(crate) fn classify_alone(
+    path: &Path,
+    kind: EntryKind,
+    environment: &Environment,
+    mac: &Mac,
+) -> Scan {
+    let (mut scan, reporter) = Scan::channel(path, 0);
+    let protected = Protected::read(mac);
+    let places = Locations::find(environment, mac, &protected).places;
+    let classifier = Classifier::new(&reporter, mac, protected, places).without_ages();
+    let root = classifier.root(path.into(), kind);
+    reporter.folder_done(EntryId::ROOT);
+    classifier.finish(&root, true);
+    reporter.finish(None);
+    scan.wait();
+    scan
+}
+
 fn start(
     path: &Path,
     mac: impl FnOnce() -> io::Result<Mac>,
@@ -123,7 +144,19 @@ pub(crate) fn walk(
     mac: &Mac,
     is_cloud_only: impl Fn(&Stat) -> bool + Sync,
 ) {
-    walk_from(root, None, reporter, mac, is_cloud_only);
+    walk_from(root, Purpose::Folder, reporter, mac, is_cloud_only);
+}
+
+/// Like [`walk`], but for the folder at `root` as an item to delete.
+pub(crate) fn walk_item(
+    root: PathBuf,
+    environment: &Environment,
+    reporter: &Reporter,
+    mac: &Mac,
+    is_cloud_only: impl Fn(&Stat) -> bool + Sync,
+) {
+    let purpose = Purpose::Item(environment);
+    walk_from(root, purpose, reporter, mac, is_cloud_only);
 }
 
 /// Like [`walk`], but for a Cache Check.
@@ -134,19 +167,32 @@ pub(crate) fn walk_caches(
     is_cloud_only: impl Fn(&Stat) -> bool + Sync,
 ) {
     let root = mac.root().to_path_buf();
-    walk_from(root, Some(environment), reporter, mac, is_cloud_only);
+    walk_from(
+        root,
+        Purpose::Caches(environment),
+        reporter,
+        mac,
+        is_cloud_only,
+    );
 }
 
-/// With an environment, this scans the locations of developer caches instead
-/// of what is inside `root`.
+/// What a walk is for.
+enum Purpose<'a> {
+    Folder,
+    /// The locations of developer caches, instead of what is inside the root.
+    Caches(&'a Environment),
+    /// Checking an item again, wherever it was found.
+    Item(&'a Environment),
+}
+
 fn walk_from(
     root: PathBuf,
-    environment: Option<&Environment>,
+    purpose: Purpose,
     reporter: &Reporter,
     mac: &Mac,
     is_cloud_only: impl Fn(&Stat) -> bool + Sync,
 ) {
-    let whole_mac = mac.is_root(&root) && environment.is_none();
+    let whole_mac = mac.is_root(&root) && matches!(purpose, Purpose::Folder);
     let boundaries = mac.boundaries(&root);
     // Classifying the root reads the disk, which the caller's thread may not
     // do without downloading.
@@ -154,18 +200,26 @@ fn walk_from(
         let prepare = scope.spawn(|| {
             cloud::forbid_downloads().ok()?;
             let protected = Protected::read(mac);
-            let Some(environment) = environment else {
-                let places = Places::usual(mac, &protected);
-                let classifier = Classifier::new(reporter, mac, protected, places);
-                let root = classifier.root(root);
-                return Some((classifier, root, None));
+            let new = |protected, places| Classifier::new(reporter, mac, protected, places);
+            let (classifier, locations) = match purpose {
+                Purpose::Folder => {
+                    let places = Places::usual(mac, &protected);
+                    (new(protected, places), None)
+                }
+                Purpose::Caches(environment) => {
+                    let mut locations = Locations::find(environment, mac, &protected);
+                    let places = std::mem::take(&mut locations.places);
+                    let classifier = new(protected, places);
+                    let locations = locations.choose(&classifier);
+                    (classifier, Some(locations))
+                }
+                Purpose::Item(environment) => {
+                    let places = Locations::find(environment, mac, &protected).places;
+                    (new(protected, places).without_ages(), None)
+                }
             };
-            let mut locations = Locations::find(environment, mac, &protected);
-            let places = std::mem::take(&mut locations.places);
-            let classifier = Classifier::new(reporter, mac, protected, places);
-            let locations = locations.choose(&classifier);
-            let root = classifier.root(root);
-            Some((classifier, root, Some(locations)))
+            let root = classifier.root(root, EntryKind::Folder);
+            Some((classifier, root, locations))
         });
         prepare.join().expect("preparing a scan doesn't panic")
     });
@@ -550,7 +604,7 @@ impl Drop for Reading<'_> {
     }
 }
 
-fn allocated(stat: &Stat) -> u64 {
+pub(crate) fn allocated(stat: &Stat) -> u64 {
     stat.st_blocks.unsigned_abs() * 512
 }
 

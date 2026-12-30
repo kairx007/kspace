@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, OsStr, OsString, c_char};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use std::{env, fs, io, ptr};
 
@@ -27,7 +28,7 @@ const DISKUTIL: &str = "/usr/sbin/diskutil";
 const SYSTEM_VOLUMES: &str = "System/Volumes";
 const DATA_VOLUME: &str = "System/Volumes/Data";
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Mac {
     /// `/`, except in tests.
     root: PathBuf,
@@ -37,11 +38,11 @@ pub(crate) struct Mac {
     firmlinks: Vec<Firmlink>,
     /// Whether macOS gave this program Full Disk Access.
     full_disk_access: bool,
-    programs: Box<dyn Programs>,
+    programs: Arc<dyn Programs>,
 }
 
 /// A disk or volume attached to a folder.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Mount {
     path: PathBuf,
     /// What is attached, such as `/dev/disk3s5` or `//server/share`.
@@ -83,7 +84,7 @@ impl Mount {
 }
 
 /// One folder on the Data volume that has a second path on the system volume.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Firmlink {
     system: PathBuf,
     data: PathBuf,
@@ -173,7 +174,7 @@ impl Mac {
             // macOS has no way to ask, but reading this folder takes it and
             // never makes macOS ask the user.
             full_disk_access: fs::read_dir("/Library/Application Support/com.apple.TCC").is_ok(),
-            programs: Box::new(RealPrograms {
+            programs: Arc::new(RealPrograms {
                 limit: Duration::from_secs(10),
             }),
         })
@@ -185,6 +186,21 @@ impl Mac {
 
     pub(crate) fn home(&self) -> Option<&Path> {
         self.home.as_deref()
+    }
+
+    pub(crate) fn programs(&self) -> &dyn Programs {
+        &*self.programs
+    }
+
+    /// Where a disk or volume is attached at `path` or anywhere inside it, by
+    /// whichever path. Asks no disk about it.
+    pub(crate) fn attached_in(&self, path: &Path) -> Option<&Path> {
+        let paths: Vec<_> = self.paths(path).collect();
+        let inside = |mount: &&Mount| {
+            let mut mounts = self.paths(&mount.path);
+            mounts.any(|mount| paths.iter().any(|path| mount.starts_with(path)))
+        };
+        self.mounts.iter().find(inside).map(|m| m.path.as_path())
     }
 
     /// Whether looking at `path` can't end up waiting for a server.
@@ -479,7 +495,17 @@ pub(crate) mod tests {
             mounts: Vec::new(),
             firmlinks: Vec::new(),
             full_disk_access: false,
-            programs: Box::new(PretendPrograms::default()),
+            programs: Arc::new(PretendPrograms::default()),
+        }
+    }
+
+    impl Mac {
+        /// The same Mac with other programs.
+        pub(crate) fn with_programs(self, programs: impl Programs + 'static) -> Self {
+            Self {
+                programs: Arc::new(programs),
+                ..self
+            }
         }
     }
 
@@ -542,7 +568,7 @@ pub(crate) mod tests {
                             data: data.join(path),
                         })
                         .into(),
-                    programs: Box::new(programs.clone()),
+                    programs: Arc::new(programs.clone()),
                     ..bare(&root)
                 },
                 _temp: temp,

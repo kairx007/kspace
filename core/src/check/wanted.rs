@@ -33,7 +33,7 @@ const USUAL: [(Tool, &str); 19] = [
 
 /// Environment variables, in the order in which programs see them.
 #[derive(Debug, Default)]
-pub(crate) struct Environment(pub(super) Vec<(OsString, OsString)>);
+pub(crate) struct Environment(pub(crate) Vec<(OsString, OsString)>);
 
 impl Environment {
     pub(super) fn read() -> Self {

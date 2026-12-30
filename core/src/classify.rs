@@ -40,6 +40,8 @@ pub(crate) struct Classifier<'a> {
     repos: Repos<'a>,
     /// The ages of projects that start above the scanned folder.
     outside: Memo<Time>,
+    /// Whether to find out how old projects are that start above the scan.
+    ages: bool,
 }
 
 /// A folder that isn't completely scanned yet, or any other entry that is an
@@ -108,17 +110,27 @@ impl<'a> Classifier<'a> {
             places: places.with_all_paths(mac),
             repos: Repos::new(mac),
             outside: Memo::default(),
+            ages: true,
         }
     }
 
-    /// Classifies the scanned folder itself.
-    pub(crate) fn root(&self, path: PathBuf) -> Arc<Folder> {
+    /// Leaves out the ages of projects around the scanned folder, which take
+    /// long to find out and make no difference to a level.
+    pub(crate) fn without_ages(self) -> Self {
+        Self {
+            ages: false,
+            ..self
+        }
+    }
+
+    /// Classifies the scanned folder itself, or an item of another kind.
+    pub(crate) fn root(&self, path: PathBuf, kind: EntryKind) -> Arc<Folder> {
         let place = self.protected.locate(&path, self.mac);
         let protection = self.protected.protection(&place);
         if let Some(protection) = protection {
             self.reporter.protected(EntryId::ROOT, protection);
         }
-        let detection = self.detect(&path, EntryKind::Folder);
+        let detection = self.detect(&path, kind);
         // Whatever is in an item belongs to it, even if the scan starts
         // further down. Without evidence it may be no item at all, though.
         let inside_item = || {
@@ -316,6 +328,7 @@ impl<'a> Classifier<'a> {
                 }
                 match &detection.project {
                     None => self.report_modified(folder.id, modified.max(changed)),
+                    Some(_) if !self.ages => {}
                     Some(project) if *project_outside => {
                         self.report_modified(folder.id, self.outside_modified(project));
                     }
@@ -413,7 +426,7 @@ fn is_doubtful(entry: &Listed, path: &Path) -> bool {
         }
 }
 
-fn is_repo_data(name: &OsStr) -> bool {
+pub(crate) fn is_repo_data(name: &OsStr) -> bool {
     name.eq_ignore_ascii_case(".git")
 }
 

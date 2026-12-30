@@ -92,7 +92,7 @@ struct Node {
     name_start: usize,
     /// The rest of the entry's identity. Means nothing without a device.
     inode: u64,
-    modified: i64,
+    state: u64,
     parent: EntryId,
     // The root is nobody's child, so its id marks the end of these lists.
     first_child: EntryId,
@@ -175,6 +175,11 @@ impl Tree {
         self.nodes.len()
     }
 
+    /// Every entry, each after the folder it is in.
+    pub(crate) fn ids(&self) -> impl Iterator<Item = EntryId> + use<> {
+        (0..self.nodes.len() as u32).map(EntryId)
+    }
+
     /// Adds entries to a folder and returns their ids, which follow on from
     /// the last one given out.
     pub(crate) fn add(
@@ -239,12 +244,12 @@ impl Tree {
         let name = entry.name.as_bytes();
         let name_start = self.names.len();
         self.names.extend_from_slice(name);
-        let (device, inode, modified) = self.pack(entry.identity);
+        let (device, inode, state) = self.pack(entry.identity);
         self.nodes.push(Node {
             size: entry.size,
             name_start,
             inode,
-            modified,
+            state,
             device,
             name_len: u16::try_from(name.len()).expect("names are short"),
             parent,
@@ -261,9 +266,9 @@ impl Tree {
 
     /// Says which folder the root is.
     pub(crate) fn identify_root(&mut self, identity: Identity) {
-        let (device, inode, modified) = self.pack(Some(identity));
+        let (device, inode, state) = self.pack(Some(identity));
         let root = &mut self.nodes[EntryId::ROOT.index()];
-        (root.device, root.inode, root.modified) = (device, inode, modified);
+        (root.device, root.inode, root.state) = (device, inode, state);
     }
 
     pub(crate) fn identity(&self, id: EntryId) -> Option<Identity> {
@@ -272,12 +277,12 @@ impl Tree {
         Some(Identity {
             device: self.devices[device],
             inode: node.inode,
-            modified: node.modified,
+            state: node.state,
         })
     }
 
     /// An identity as a node keeps it.
-    fn pack(&mut self, identity: Option<Identity>) -> (u16, u64, i64) {
+    fn pack(&mut self, identity: Option<Identity>) -> (u16, u64, u64) {
         let Some(identity) = identity else {
             return (0, 0, 0);
         };
@@ -287,7 +292,7 @@ impl Tree {
             self.devices.len() - 1
         });
         let device = u16::try_from(index + 1).expect("few devices");
-        (device, identity.inode, identity.modified)
+        (device, identity.inode, identity.state)
     }
 
     fn name(&self, id: EntryId) -> &OsStr {
