@@ -22,6 +22,7 @@ use ratatui::{DefaultTerminal, Frame};
 
 use crate::browser::Browser;
 use crate::reclaimable::ReclaimableView;
+use crate::status::Subject;
 use crate::summary::Summary;
 pub use crate::text::printable;
 
@@ -36,6 +37,7 @@ enum View {
 
 pub struct App {
     scan: Scan,
+    subject: Subject,
     /// Tells the time that ages are relative to.
     clock: fn() -> SystemTime,
     view: View,
@@ -50,11 +52,22 @@ pub struct App {
 }
 
 impl App {
+    /// Shows a scan of a folder, starting with what is in it.
     pub fn new(scan: Scan) -> Self {
+        Self::start(scan, Subject::Scan, View::Browser)
+    }
+
+    /// Shows a Cache Check, starting with the caches it finds.
+    pub fn cache_check(scan: Scan) -> Self {
+        Self::start(scan, Subject::CacheCheck, View::Reclaimable)
+    }
+
+    fn start(scan: Scan, subject: Subject, view: View) -> Self {
         Self {
-            browser: Browser::new(scan.tree()),
-            reclaimable: ReclaimableView::new(&scan),
-            view: View::Browser,
+            browser: Browser::new(scan.tree(), subject),
+            reclaimable: ReclaimableView::new(&scan, subject),
+            view,
+            subject,
             clock: SystemTime::now,
             scan,
             summary: None,
@@ -80,7 +93,7 @@ impl App {
             summary.refresh(&self.scan, changed);
         } else if changed && !self.key_pressed && self.scan.summary().is_some() {
             // Nothing changes after a scan has finished, so this happens once.
-            self.summary = Some(Summary::new(&self.scan));
+            self.summary = Some(Summary::new(&self.scan, self.subject));
         }
         changed
     }
@@ -100,7 +113,7 @@ impl App {
                 _ => {}
             }
         } else if key.code == Char('s') {
-            self.summary = Some(Summary::new(&self.scan));
+            self.summary = Some(Summary::new(&self.scan, self.subject));
         } else {
             let scan = &self.scan;
             match (key.code, self.view) {

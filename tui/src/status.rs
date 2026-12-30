@@ -1,6 +1,6 @@
 //! Words for how far a scan has got and which sizes are too low.
 
-use kspace_core::{DiskKind, Entry, EntryKind, Scan, ScanState, Unreadable};
+use kspace_core::{DiskKind, Entry, EntryId, EntryKind, Scan, ScanState, Unreadable};
 
 use crate::text;
 
@@ -15,37 +15,59 @@ pub(crate) const FULL_DISK_ACCESS: [&str; 6] = [
     "Some folders may stay blocked, because macOS opens them only to Apple's own programs.",
 ];
 
+/// What is being shown. Both are a [`Scan`], but a Cache Check has no folder of
+/// its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Subject {
+    Scan,
+    CacheCheck,
+}
+
 /// One line about the scan as a whole.
-pub(crate) fn scan(scan: &Scan) -> String {
+pub(crate) fn scan(scan: &Scan, subject: Subject) -> String {
     let progress = scan.progress();
     let items = text::count(progress.items, "item", "items");
     let found = format!("{items}, {} found", text::size(progress.space));
+    let (running, name) = match subject {
+        Subject::Scan => ("Scanning", "Scan"),
+        Subject::CacheCheck => ("Checking", "Cache Check"),
+    };
     match scan.state() {
-        ScanState::Running => format!("Scanning… {found} so far"),
-        ScanState::Cancelled => format!("Scan incomplete (cancelled): {found}"),
-        ScanState::Failed => format!("Scan incomplete (failed): {found}"),
+        ScanState::Running => format!("{running}… {found} so far"),
+        ScanState::Cancelled => format!("{name} incomplete (cancelled): {found}"),
+        ScanState::Failed => format!("{name} incomplete (failed): {found}"),
         ScanState::Finished => {
-            let except = if is_partly_unreadable(&scan.tree().root()) {
-                ", partly unreadable"
-            } else {
-                ""
-            };
+            let mut except = String::new();
+            if is_partly_unreadable(&scan.tree().root()) {
+                except += ", partly unreadable";
+            }
+            if misses_a_disk(scan, subject) {
+                let skipped = scan.skipped_disks().len() as u64;
+                except += &format!(", {} skipped", text::count(skipped, "disk", "disks"));
+            }
             let unaccounted = scan.summary().map_or(String::new(), |summary| {
                 let size = text::size(summary.unaccounted());
                 format!(", {size} unaccounted")
             });
-            format!("Scan finished{except}: {found}{unaccounted}")
+            format!("{name} finished{except}: {found}{unaccounted}")
         }
     }
 }
 
+/// Whether a disk was skipped that may hold a cache. A Cache Check only comes
+/// across disks where a cache should be, while a scan leaves them out on purpose.
+pub(crate) fn misses_a_disk(scan: &Scan, subject: Subject) -> bool {
+    subject == Subject::CacheCheck && !scan.skipped_disks().is_empty()
+}
+
 /// A size as a total that says when it is too low because `folder` isn't
 /// completely scanned, in at most `max` columns.
-pub(crate) fn total(size: u64, folder: &Entry, state: ScanState, max: u16) -> String {
+pub(crate) fn total(size: u64, folder: &Entry, scan: &Scan, subject: Subject, max: u16) -> String {
     let size = text::size(size);
-    let (long, short) = if !folder.finished && state == ScanState::Running {
+    let (long, short) = if !folder.finished && scan.state() == ScanState::Running {
         (format!("{size} so far"), format!("{size}…"))
-    } else if is_incomplete(folder) {
+    } else if is_incomplete(folder) || (folder.id == EntryId::ROOT && misses_a_disk(scan, subject))
+    {
         (format!("At least {size}"), format!("{size}+"))
     } else {
         (format!("Total {size}"), size)
@@ -76,6 +98,14 @@ pub(crate) fn mark(entry: &Entry, state: ScanState) -> char {
         '…'
     } else {
         ' '
+    }
+}
+
+/// Like [`mark`], for a size that is too low if anything at all was missed.
+pub(crate) fn mark_whole(scan: &Scan, subject: Subject) -> char {
+    match mark(&scan.tree().root(), scan.state()) {
+        ' ' if misses_a_disk(scan, subject) => '!',
+        mark => mark,
     }
 }
 
@@ -113,12 +143,23 @@ pub(crate) fn disk(kind: DiskKind) -> &'static str {
 }
 
 /// Why a folder has no entries to show.
-pub(crate) fn nothing_to_list(folder: &Entry, state: ScanState) -> &'static [&'static str] {
+pub(crate) fn nothing_to_list(
+    folder: &Entry,
+    state: ScanState,
+    subject: Subject,
+) -> &'static [&'static str] {
     match folder.unreadable {
         Some(Unreadable::PrivacyProtection) => &FULL_DISK_ACCESS,
         Some(Unreadable::Permission) => &["You don't have permission to read this folder"],
         Some(Unreadable::Other) => &["This folder couldn't be read"],
         None if !folder.finished && state == ScanState::Running => &["Nothing found yet"],
+        None if subject == Subject::CacheCheck && folder.id == EntryId::ROOT => {
+            if folder.finished {
+                &["No known cache folders exist"]
+            } else {
+                &["The Cache Check is incomplete"]
+            }
+        }
         None if !folder.finished => &["This folder wasn't fully scanned"],
         None if folder.cloud_only => &["This folder is only in the cloud"],
         None => &["This folder is empty"],
@@ -126,15 +167,22 @@ pub(crate) fn nothing_to_list(folder: &Entry, state: ScanState) -> &'static [&'s
 }
 
 /// Why there are no reclaimable items to show.
-pub(crate) fn nothing_reclaimable(scan: &Scan) -> &'static str {
+pub(crate) fn nothing_reclaimable(scan: &Scan, subject: Subject) -> String {
+    let (nothing, name) = match subject {
+        Subject::Scan => ("Nothing reclaimable found", "scan"),
+        Subject::CacheCheck => ("No developer caches found", "Cache Check"),
+    };
     match scan.state() {
-        ScanState::Running => "Nothing reclaimable found yet",
+        ScanState::Running => format!("{nothing} yet"),
         ScanState::Cancelled | ScanState::Failed => {
-            "Nothing reclaimable found, but the scan is incomplete"
+            format!("{nothing}, but the {name} is incomplete")
         }
         ScanState::Finished if is_incomplete(&scan.tree().root()) => {
-            "Nothing reclaimable found, but some folders couldn't be read"
+            format!("{nothing}, but some folders couldn't be read")
         }
-        ScanState::Finished => "Nothing reclaimable found",
+        ScanState::Finished if misses_a_disk(scan, subject) => {
+            format!("{nothing}, but a skipped disk may hold some")
+        }
+        ScanState::Finished => nothing.into(),
     }
 }

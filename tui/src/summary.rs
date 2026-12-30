@@ -12,12 +12,13 @@ use ratatui::text::Line;
 
 use crate::footer;
 use crate::pace::Pace;
-use crate::status;
+use crate::status::{self, Subject};
 use crate::text::{self, count, keep_end, printable, size};
 
 const KEYS: [&str; 3] = ["↑↓ scroll", "s back", "q quit"];
 
 pub(crate) struct Summary {
+    subject: Subject,
     lines: Vec<String>,
     /// The first line on screen, once wrapped.
     top: usize,
@@ -25,9 +26,10 @@ pub(crate) struct Summary {
 }
 
 impl Summary {
-    pub(crate) fn new(scan: &Scan) -> Self {
+    pub(crate) fn new(scan: &Scan, subject: Subject) -> Self {
         Self {
-            lines: write(scan),
+            subject,
+            lines: write(scan, subject),
             top: 0,
             writing: Pace::new(),
         }
@@ -38,7 +40,7 @@ impl Summary {
     pub(crate) fn refresh(&mut self, scan: &Scan, changed: bool) {
         let ended = scan.state() != ScanState::Running;
         if self.writing.is_due(changed, ended) {
-            self.lines = write(scan);
+            self.lines = write(scan, self.subject);
         }
     }
 
@@ -72,24 +74,31 @@ impl Summary {
             frame.render_widget(Line::from(line.as_str()), area);
         }
 
-        let heading = format!("Summary of {}", printable(scan.tree().root().name));
+        let heading = match self.subject {
+            Subject::Scan => format!("Summary of {}", printable(scan.tree().root().name)),
+            Subject::CacheCheck => "Summary of the Cache Check".into(),
+        };
         frame.render_widget(keep_end(&heading, title.width).bold(), title);
         let more = if self.top < last_top { "↓ more" } else { "" };
         footer::draw(more, &KEYS, frame, bottom);
     }
 }
 
-fn write(scan: &Scan) -> Vec<String> {
+fn write(scan: &Scan, subject: Subject) -> Vec<String> {
     let summary = scan.summary();
     let found = size(scan.progress().space);
-    let found = if status::is_incomplete(&scan.tree().root()) {
-        format!("Found: at least {found}")
-    } else {
-        format!("Found: {found}")
-    };
+    let found =
+        if status::is_incomplete(&scan.tree().root()) || status::misses_a_disk(scan, subject) {
+            format!("Found: at least {found}")
+        } else {
+            format!("Found: {found}")
+        };
     // Low windows have no other place that tells how the scan ended.
-    let mut lines = vec![status::scan(scan)];
-    let mut heading = "Not counted in this scan";
+    let mut lines = vec![status::scan(scan, subject)];
+    let mut heading = match subject {
+        Subject::Scan => "Not counted in this scan",
+        Subject::CacheCheck => "Not counted in this Cache Check",
+    };
     let (causes, disks) = if let Some(summary) = &summary {
         let unaccounted = summary.unaccounted();
         lines.push(format!(
@@ -109,7 +118,7 @@ fn write(scan: &Scan) -> Vec<String> {
         (summary.causes.clone(), summary.skipped_disks.clone())
     } else {
         lines.push(found);
-        lines.push(why_no_comparison(scan).into());
+        lines.push(why_no_comparison(scan, subject).into());
         (scan.unreadable_folders(), scan.skipped_disks())
     };
 
@@ -156,8 +165,8 @@ fn section(lines: &mut Vec<String>, heading: &str, items: impl IntoIterator<Item
     lines.extend(items.into_iter().map(|item| format!("  {item}")));
 }
 
-fn why_no_comparison(scan: &Scan) -> &'static str {
-    if scan.tree().root().name != Path::new("/") {
+fn why_no_comparison(scan: &Scan, subject: Subject) -> &'static str {
+    if subject == Subject::CacheCheck || scan.tree().root().name != Path::new("/") {
         return "Scan the whole Mac with \"kspace /\" to see unaccounted space.";
     }
     match scan.state() {

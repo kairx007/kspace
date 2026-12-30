@@ -1,10 +1,11 @@
-//! Runs kspace in a real pseudo-terminal and checks that the terminal is left
-//! as it was, whichever way kspace ends.
+//! Runs kspace in a real pseudo-terminal. Checks that the terminal is left as it
+//! was, whichever way kspace ends, and what the whole program finds in temporary
+//! folders.
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -98,6 +99,15 @@ impl Pty {
             assert!(Instant::now() < deadline, "no {text:?} in\n{}", self.text());
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// The only row that contains this text.
+    #[track_caller]
+    fn row(&self, text: &str) -> String {
+        let screen = self.text();
+        let rows: Vec<_> = screen.lines().filter(|row| row.contains(text)).collect();
+        assert_eq!(rows.len(), 1, "rows with {text:?} in\n{screen}");
+        rows[0].to_owned()
     }
 
     fn text(&self) -> String {
@@ -204,6 +214,210 @@ fn kspace_with_a_path_scans_that_folder() {
     )
     .unwrap();
     explore(kspace().current_dir(folder.path()).args(["--", "-odd"]));
+    // Even if it is named like the command for a Cache Check.
+    fs::rename(folder.path().join("-odd"), folder.path().join("dev")).unwrap();
+    explore(kspace().current_dir(folder.path()).arg("./dev"));
+    explore(kspace().current_dir(folder.path()).args(["--", "dev"]));
+}
+
+/// A pretend home folder, for tests of what is reclaimable.
+struct Home(TempDir);
+
+impl Home {
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+
+    fn path(&self, path: &str) -> PathBuf {
+        self.0.path().join(path)
+    }
+
+    fn write(&self, path: &str, bytes: usize) {
+        let path = self.path(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = File::create(path).unwrap();
+        file.write_all(&vec![1; bytes]).unwrap();
+        // So that macOS has settled how much space it takes.
+        file.sync_all().unwrap();
+    }
+
+    /// Fills the default npm cache with 6 MB.
+    fn write_npm_cache(&self) {
+        self.write(".npm/_cacache/index-v5/01/a", 1_000);
+        self.write(".npm/_cacache/content-v2/sha512/01/a", 6_000_000);
+    }
+
+    /// A program for which this is the home folder. Nothing in the environment
+    /// leads it to the real one, or to caches that a variable moved.
+    fn command(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
+        command.env_clear().env("HOME", self.0.path());
+        command
+    }
+
+    fn git(&self, folder: &str, arguments: &[&str]) {
+        let mut git = self.command("git");
+        git.envs(env::var_os("PATH").map(|path| ("PATH", path)))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(self.path(folder));
+        let output = git.args(arguments).output().unwrap();
+        assert!(output.status.success(), "git {arguments:?}: {output:?}");
+    }
+}
+
+#[test]
+fn reclaimable_shows_what_is_in_the_scanned_folder_and_nothing_else() {
+    let home = Home::new();
+    home.write("projects/shop/package.json", 10);
+    home.write("projects/shop/node_modules/react/index.js", 3_000_000);
+    // Nothing says what this is, apart from its name.
+    home.write("projects/copy/node_modules/react/index.js", 2_000_000);
+    home.write("projects/site/package.json", 10);
+    home.write("projects/site/node_modules/react/index.js", 4_000_000);
+    home.git("projects/site", &["init", "--quiet"]);
+    home.git("projects/site", &["add", "--force", "node_modules"]);
+    home.write("projects/engine/Cargo.toml", 10);
+    home.write("projects/engine/target/CACHEDIR.TAG", 10);
+    home.write("projects/engine/target/debug/engine", 5_000_000);
+    home.write("projects/bench/target/results.csv", 7_000_000);
+    home.write("projects/api/pyproject.toml", 10);
+    home.write("projects/api/main.py", 10);
+    home.write("projects/api/__pycache__/main.cpython-312.pyc", 500_000);
+    home.write("projects/api/.venv/pyvenv.cfg", 10);
+    home.write("projects/api/.venv/lib/pad.py", 1_000_000);
+    // Outside the scanned folder.
+    home.write_npm_cache();
+    home.write("Library/Caches/Arc/data", 1_000_000);
+
+    let mut pty = Pty::new();
+    let mut command = home.command(env!("CARGO_BIN_EXE_kspace"));
+    let child = pty.start(command.arg(home.path("projects")));
+    pty.wait_for("Scan finished");
+    pty.press('\t');
+    pty.wait_for("Reclaimable in ");
+
+    pty.wait_for("JavaScript dependencies  3 items");
+    let text = pty.text();
+    let rows = text
+        .lines()
+        .skip(1)
+        .take_while(|row| !row.trim().is_empty());
+    // After the size and the bar.
+    let categories: Vec<_> = rows
+        .map(|row| {
+            let name = row.chars().skip(22).collect::<String>();
+            (row[2..11].trim().to_owned(), name.trim_end().to_owned())
+        })
+        .collect();
+    let expected = [
+        ("12.0 MB", "Rust build output  2 items"),
+        ("9.0 MB", "JavaScript dependencies  3 items"),
+        ("1.0 MB", "Python virtual environments  1 item"),
+        // In whole blocks of the disk.
+        ("503.8 KB", "Python bytecode  1 item"),
+    ];
+    assert_eq!(
+        categories,
+        expected.map(|(size, name)| (size.into(), name.into())),
+        "in\n{text}"
+    );
+    assert!(text.contains("Total 22.5 MB "), "{text}");
+
+    for (category, total, items) in [
+        (
+            "Rust build output",
+            "12.0 MB",
+            &[
+                (" 7.0 MB Careful ", " bench/target/"),
+                (" 5.0 MB Safe ", " engine/target/"),
+            ][..],
+        ),
+        (
+            "JavaScript dependencies",
+            "9.0 MB",
+            &[
+                // Tracked by git.
+                (" 4.0 MB Careful ", " site/node_modules/"),
+                (" 3.0 MB Safe ", " shop/node_modules/"),
+                (" 2.0 MB Careful ", " copy/node_modules/"),
+            ],
+        ),
+        (
+            "Python virtual environments",
+            "1.0 MB",
+            &[(" 1.0 MB Careful ", " api/.venv/")],
+        ),
+        (
+            "Python bytecode",
+            "503.8 KB",
+            &[(" 503.8 KB Safe ", " api/__pycache__/")],
+        ),
+    ] {
+        pty.press('l');
+        pty.wait_for(&format!("{category}, biggest first"));
+        pty.wait_for(&format!("Total {total}"));
+        let text = pty.text();
+        let rows = text.lines().skip(1);
+        let rows: Vec<_> = rows.take_while(|row| !row.trim().is_empty()).collect();
+        assert_eq!(rows.len(), items.len(), "{text}");
+        for (row, (start, path)) in rows.iter().zip(items) {
+            assert!(
+                row.contains(start) && row.trim_end().ends_with(path),
+                "{text}"
+            );
+        }
+        pty.press('h');
+        pty.wait_for("Reclaimable in ");
+        pty.press('j');
+    }
+    pty.press('q');
+    assert!(wait(child).success());
+    pty.assert_restored();
+}
+
+#[test]
+fn kspace_dev_shows_the_caches_of_the_home_folder() {
+    let home = Home::new();
+    home.write_npm_cache();
+    home.write("Library/Caches/Arc/data", 1_000_000);
+    home.write("projects/shop/package.json", 10);
+    home.write("projects/shop/node_modules/react/index.js", 3_000_000);
+
+    let mut pty = Pty::new();
+    // A folder with the same name in the current one makes no difference.
+    home.write("dev/movie.mov", 2_000_000);
+    let mut command = home.command(env!("CARGO_BIN_EXE_kspace"));
+    let child = pty.start(command.arg("dev").current_dir(home.path("")));
+    // Nothing of the real home folder is in here, or it would be much more.
+    pty.wait_for("Cache Check finished: 11 items, 7.0 MB found");
+    pty.assert_taken_over();
+    pty.wait_for("Developer caches on this Mac");
+    pty.wait_for("Total 7.0 MB");
+    assert!(pty.row("npm cache").contains("6.0 MB"));
+    assert!(pty.row("App caches").contains("1.0 MB"));
+    assert!(!pty.text().contains("JavaScript"), "{}", pty.text());
+
+    pty.press('l');
+    pty.wait_for("Evidence: index-v5");
+    assert!(pty.row(" Safe ").contains("/.npm/_cacache/"));
+    pty.press('h');
+    pty.press('j');
+    pty.press('l');
+    pty.wait_for("Evidence: in a cache folder");
+    assert!(pty.row(" Careful ").contains("/Library/Caches/Arc/"));
+
+    pty.press('\t');
+    pty.wait_for("Folders checked for developer caches");
+    let text = pty.text();
+    let folders = text.lines().skip(1).map(str::trim_end);
+    let folders: Vec<_> = folders.take_while(|row| !row.is_empty()).collect();
+    assert_eq!(folders.len(), 2, "{text}");
+    assert!(folders[0].ends_with("/.npm/_cacache/"), "{text}");
+    assert!(folders[1].ends_with("/Library/Caches/"), "{text}");
+
+    pty.press('q');
+    assert!(wait(child).success());
+    pty.assert_restored();
 }
 
 #[test]
