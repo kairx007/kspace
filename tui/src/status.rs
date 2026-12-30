@@ -124,3 +124,17 @@ pub(crate) fn nothing_to_list(folder: &Entry, state: ScanState) -> &'static [&'s
         None => &["This folder is empty"],
     }
 }
+
+/// Why there are no reclaimable items to show.
+pub(crate) fn nothing_reclaimable(scan: &Scan) -> &'static str {
+    match scan.state() {
+        ScanState::Running => "Nothing reclaimable found yet",
+        ScanState::Cancelled | ScanState::Failed => {
+            "Nothing reclaimable found, but the scan is incomplete"
+        }
+        ScanState::Finished if is_incomplete(&scan.tree().root()) => {
+            "Nothing reclaimable found, but some folders couldn't be read"
+        }
+        ScanState::Finished => "Nothing reclaimable found",
+    }
+}

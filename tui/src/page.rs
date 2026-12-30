@@ -5,14 +5,14 @@ use kspace_core::{Entry, Scan};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Stylize;
-use ratatui::text::Line;
+use ratatui::text::{Line, Text};
 
 use crate::footer;
 use crate::status;
 use crate::text::{self, keep_start};
 
 /// Narrower windows leave out the size, to keep room for the name.
-pub(crate) const SIZE_MIN_WIDTH: u16 = 18;
+const SIZE_MIN_WIDTH: u16 = 18;
 /// Narrower windows leave out the bar too.
 const BAR_MIN_WIDTH: u16 = 30;
 /// Fits any size with a mark for being too low.
@@ -20,7 +20,7 @@ const TOTAL_MIN_WIDTH: u16 = 9;
 /// Lower windows leave out the line about the whole scan.
 const PROGRESS_MIN_HEIGHT: u16 = 4;
 /// How much of the list anything drawn below it has to leave.
-pub(crate) const LIST_MIN_HEIGHT: u16 = 4;
+const LIST_MIN_HEIGHT: u16 = 4;
 
 pub(crate) struct Page<'a> {
     pub(crate) title: String,
@@ -78,13 +78,32 @@ impl Page<'_> {
     }
 }
 
-/// How a row starts: a free column, the mark, the size and its share of the
-/// total, as far as the window is wide enough.
-pub(crate) fn size_and_bar(mark: char, size: u64, total: u64, width: u16) -> String {
+/// Draws lines at the bottom of a list's area if that leaves enough of the
+/// list, and returns the area left.
+pub(crate) fn draw_below(lines: Vec<Line>, frame: &mut Frame, area: Rect) -> Rect {
+    let height = lines.len() as u16;
+    if height + LIST_MIN_HEIGHT > area.height {
+        return area;
+    }
+    let [list, below] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(height)]).areas(area);
+    frame.render_widget(Text::from(lines), below);
+    list
+}
+
+/// Like [`size_and_bar`], without the bar.
+pub(crate) fn mark_and_size(mark: char, size: u64, width: u16) -> String {
     let mut start = format!(" {mark}");
     if width >= SIZE_MIN_WIDTH {
         start += &format!("{:>8} ", text::size(size));
     }
+    start
+}
+
+/// How a row starts: a free column, the mark, the size and its share of the
+/// total, as far as the window is wide enough.
+pub(crate) fn size_and_bar(mark: char, size: u64, total: u64, width: u16) -> String {
+    let mut start = mark_and_size(mark, size, width);
     if width >= BAR_MIN_WIDTH {
         start += &text::bar(size, total);
         start.push(' ');
@@ -100,9 +119,10 @@ pub(crate) struct Name<'a> {
     pub(crate) cut: fn(&str, u16) -> String,
     /// Whether to end it with a slash.
     pub(crate) is_folder: bool,
-    /// Left out if it leaves less than `min_width` for a longer text.
+    /// Left out if the text would be cut to less than `min_width` for it, or
+    /// cut at all if that is `None`.
     pub(crate) note: &'a str,
-    pub(crate) min_width: u16,
+    pub(crate) min_width: Option<u16>,
 }
 
 impl Name<'_> {
@@ -113,7 +133,8 @@ impl Name<'_> {
         if !self.note.is_empty() {
             let with_gap = format!("  {}", self.note);
             let without_note = left.saturating_sub(text::width(&with_gap) as u16);
-            let needed = text::width(self.text).min(self.min_width.into());
+            let full = text::width(self.text);
+            let needed = self.min_width.map_or(full, |min| full.min(min.into()));
             if usize::from(without_note) >= needed {
                 left = without_note;
                 note = with_gap;

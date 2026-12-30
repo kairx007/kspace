@@ -1,6 +1,7 @@
 //! Turning names and sizes into text that is safe to print and fits.
 
 use std::ffi::OsStr;
+use std::time::SystemTime;
 
 use ratatui::buffer::CellWidth;
 use unicode_segmentation::UnicodeSegmentation;
@@ -135,6 +136,32 @@ pub(crate) fn size(bytes: u64) -> String {
         }
     }
     format!("{:.1} EB", value / 1_000.0)
+}
+
+/// How long ago something was, in the largest unit that isn't too rough. Never
+/// wider than 10 columns below 1,000 years.
+pub(crate) fn age(time: SystemTime, now: SystemTime) -> String {
+    const MINUTE: u64 = 60;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+    // On average.
+    const MONTH: u64 = 2_629_746;
+    const YEAR: u64 = 12 * MONTH;
+    // A time in the future is as new as can be.
+    let seconds = now.duration_since(time).unwrap_or_default().as_secs();
+    if seconds < MINUTE {
+        "just now".into()
+    } else if seconds < HOUR {
+        count(seconds / MINUTE, "minute", "minutes")
+    } else if seconds < DAY {
+        count(seconds / HOUR, "hour", "hours")
+    } else if seconds < 2 * MONTH {
+        count(seconds / DAY, "day", "days")
+    } else if seconds < 2 * YEAR {
+        count(seconds / MONTH, "month", "months")
+    } else {
+        count(seconds / YEAR, "year", "years")
+    }
 }
 
 /// Draws `part` as a share of `whole`, in steps of an eighth of a column.

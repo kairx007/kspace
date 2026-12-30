@@ -9,10 +9,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use kspace_core::{
-    Cause, DiskKind, EntryId, EntryKind, MacUsage, NewEntry, Reporter, Scan, Unreadable, sample,
+    Category, Cause, Detection, DiskKind, EntryId, EntryKind, Evidence, MacUsage, NewEntry,
+    Protection, Reporter, Scan, Unreadable, sample,
 };
 use kspace_tui::App;
 use ratatui::Terminal;
@@ -368,7 +369,7 @@ fn entries_are_sorted_by_size_with_readable_sizes_and_a_proportion_bar() {
         "       0 B            dev.sock                              ",
         "       0 B            empty/                                ",
         "Scan finished, partly unreadable: 19 items, 6.2 GB found    ",
-        "At least 6.2 GB     ↑↓ move  → open  ← up  s summary  q quit",
+        "At least 6.2 GB     ← up  Tab reclaimable  s summary  q quit",
     ]);
 }
 
@@ -548,7 +549,7 @@ fn a_low_window_leaves_out_the_line_about_the_scan() {
     screen.assert_rows(&[
         "/sample/projects                        ",
         ">…  5.0 GB ████████   engine/  scanning ",
-        "6.2 GB so far                           ",
+        "6.2 GB so far          s summary  q quit",
     ]);
 }
 
@@ -562,14 +563,18 @@ fn no_window_is_too_small() {
                 files([]),
                 files([(OsString::from(&wide), u64::MAX)]),
                 sample::whole_mac(),
+                sample::reclaimable(),
                 nested([wide.as_str(), "👩‍👩‍👧‍👦", wide.as_str()]),
             ] {
                 let mut screen = Screen::sized(scan, width, height);
-                for key in ['j', 'j', 'k', 'l', 'l', 'j', 'h', 'l', 's', 'j', 'k'] {
+                for _ in 0..2 {
+                    for key in ['j', 'j', 'k', 'l', 'l', 'j', 'h', 'l', 's', 'j', 'k'] {
+                        screen.draw();
+                        screen.press(key);
+                    }
                     screen.draw();
-                    screen.press(key);
+                    screen.press_code(TAB);
                 }
-                screen.draw();
             }
         }
     }
@@ -591,7 +596,7 @@ fn a_running_scan_shows_progress_and_marks_unfinished_and_unreadable_folders() {
         "       0 B            dev.sock                              ",
         "       0 B            empty/                                ",
         "Scanning… 19 items, 6.2 GB found so far                     ",
-        "6.2 GB so far       ↑↓ move  → open  ← up  s summary  q quit",
+        "6.2 GB so far       ← up  Tab reclaimable  s summary  q quit",
     ]);
 
     let more = vec![new_entry("more", EntryKind::File, 2_000_000_000); 1_500];
@@ -1066,4 +1071,578 @@ fn exploring_a_real_folder() {
     );
     screen.press('q');
     assert!(screen.app.should_quit());
+}
+
+const TAB: KeyCode = KeyCode::Tab;
+
+/// The Reclaimable view, with ages relative to the time in the sample data.
+fn reclaimable(scan: Scan, width: u16, height: u16) -> Screen {
+    let mut screen = Screen {
+        app: App::new(scan).with_clock(sample::now),
+        ..Screen::sized(sample::folder(), width, height)
+    };
+    screen.draw();
+    screen.press_code(TAB);
+    screen
+}
+
+#[test]
+fn tab_opens_reclaimable_with_the_biggest_category_first() {
+    let mut screen = reclaimable(sample::reclaimable(), 80, 10);
+
+    screen.assert_rows(&[
+        "Reclaimable in /sample/sam                                                      ",
+        ">   8.0 GB █████▊     Rust build output  2 items                                ",
+        "    2.1 GB █▌         Homebrew downloads  1 item                                ",
+        "    2.0 GB █▍         JavaScript dependencies  2 items                          ",
+        "  700.0 MB ▌          App caches  1 item                                        ",
+        "  600.0 MB ▍          Python environments  1 item                               ",
+        "  400.0 MB ▎          Next.js build output  1 item                              ",
+        "                                                                                ",
+        "Scan finished: 33 items, 21.8 GB found                                          ",
+        "Total 13.8 GB                    ↑↓ move  → open  Tab folders  s summary  q quit",
+    ]);
+}
+
+#[test]
+fn opening_a_category_lists_its_items_with_level_size_age_and_evidence() {
+    let mut screen = reclaimable(sample::reclaimable(), 80, 10);
+
+    screen.press('l');
+
+    screen.assert_rows(&[
+        "Rust build output, biggest first                                                ",
+        ">   5.0 GB Safe        3 days  projects/engine/target/                          ",
+        "    3.0 GB Careful    2 years  projects/archive/target/                         ",
+        "                                                                                ",
+        "                                                                                ",
+        "                                                                                ",
+        "projects/engine/target                                                          ",
+        "Evidence: Cargo.toml                                                            ",
+        "Scan finished: 33 items, 21.8 GB found                                          ",
+        "Total 8.0 GB       ↑↓ move  ← back  Tab folders  s summary  o sort: size  q quit",
+    ]);
+
+    screen.press('j');
+    let text = screen.text();
+    assert!(text.contains("\"projects/archive/target "), "{text}");
+    assert!(text.contains("\"Evidence: none "), "{text}");
+}
+
+#[test]
+fn reclaimable_uses_the_same_movement_keys_as_the_browser() {
+    use KeyCode::{Char, Down, Enter, Left, Right, Up};
+    for [left, down, up, right] in [
+        [Left, Down, Up, Right],
+        [Char('h'), Char('j'), Char('k'), Char('l')],
+        [Left, Down, Up, Enter],
+    ] {
+        let mut screen = reclaimable(sample::reclaimable(), 80, 10);
+        screen.press_code(down);
+        screen.press_code(down);
+        assert!(screen.selected().contains("JavaScript dependencies"));
+        screen.press_code(up);
+        assert!(screen.selected().contains("Homebrew downloads"));
+        screen.press_code(down);
+
+        screen.press_code(right);
+        assert!(screen.selected().contains("projects/shop/node_modules/"));
+        screen.press_code(down);
+        assert!(
+            screen
+                .selected()
+                .contains("projects/old-blog/node_modules/")
+        );
+        let before = screen.text();
+        // Items don't open.
+        screen.press_code(right);
+        assert_eq!(screen.text(), before);
+
+        screen.press_code(left);
+        assert!(screen.selected().contains("JavaScript dependencies"));
+        screen.press_code(left);
+        assert!(screen.selected().contains("JavaScript dependencies"));
+    }
+}
+
+#[test]
+fn tab_switches_views_and_each_keeps_its_place() {
+    let mut screen = reclaimable(sample::reclaimable(), 80, 6);
+    screen.press_code(TAB);
+    // Into projects/engine, on the second entry.
+    for key in ['l', 'l', 'j'] {
+        screen.press(key);
+        screen.draw();
+    }
+    let browser = screen.text();
+    assert!(
+        browser.contains("/sample/sam/projects/engine "),
+        "{browser}"
+    );
+
+    screen.press_code(TAB);
+    for key in ['j', 'j', 'l', 'o', 'j'] {
+        screen.press(key);
+        screen.draw();
+    }
+    let reclaimable = screen.text();
+    assert!(
+        reclaimable.contains("JavaScript dependencies, oldest first"),
+        "{reclaimable}"
+    );
+    assert!(screen.selected().contains("shop/node_modules/"));
+
+    for _ in 0..2 {
+        screen.press_code(TAB);
+        assert_eq!(screen.text(), browser);
+        screen.press_code(TAB);
+        assert_eq!(screen.text(), reclaimable);
+    }
+}
+
+#[test]
+fn the_summary_opens_over_either_view_and_tab_leaves_it_for_the_other() {
+    let mut screen = reclaimable(sample::reclaimable(), 80, 10);
+    screen.press('j');
+    let before = screen.text();
+
+    screen.press('s');
+    assert!(screen.text().contains("Summary of /sample/sam"));
+    screen.press('s');
+    assert_eq!(screen.text(), before);
+
+    screen.press('s');
+    screen.press_code(TAB);
+    assert!(screen.text().contains("\"/sample/sam "));
+    screen.press('s');
+    screen.press_code(TAB);
+    assert_eq!(screen.text(), before);
+}
+
+/// The names of categories or the paths of items, from top to bottom.
+fn listed(screen: &mut Screen, column: usize) -> Vec<String> {
+    let text = screen.text();
+    let rows = text.lines().skip(1).map(|row| row.trim_matches('"'));
+    rows.take_while(|row| !row.trim().is_empty() && !row.starts_with("Scan"))
+        .map(|row| row.chars().skip(column).collect::<String>())
+        .map(|name| name.split("  ").next().unwrap().to_owned())
+        .collect()
+}
+
+/// Where the path starts in a window wide enough for everything.
+const ITEM_PATH: usize = 31;
+
+const CATEGORY: Category = Category::new("Test output");
+
+/// Reports items of one category, each with its size and age in days.
+fn report_items(reporter: &Reporter, items: &[(&str, u64, Option<u64>)]) -> Vec<EntryId> {
+    let entries = items
+        .iter()
+        .map(|&(name, size, _)| new_entry(name, EntryKind::File, size))
+        .collect();
+    let ids = reporter.entries(EntryId::ROOT, entries);
+    for (&id, &(_, _, days)) in ids.iter().zip(items) {
+        reporter.detected(id, Detection::safe(CATEGORY, Evidence::new("proof")));
+        if let Some(days) = days {
+            reporter.modified(id, sample::now() - Duration::from_secs(days * 86_400));
+        }
+    }
+    ids
+}
+
+#[test]
+fn o_sorts_by_age_with_the_oldest_first_and_unknown_ages_last() {
+    let (scan, reporter) = Scan::channel(Path::new("/files"), 0);
+    report_items(
+        &reporter,
+        &[
+            ("unknown", 900, None),
+            ("new", 800, Some(1)),
+            ("old", 100, Some(500)),
+            ("same-age-but-bigger", 200, Some(500)),
+        ],
+    );
+    let mut screen = reclaimable(scan, 90, 12);
+    screen.press('l');
+    let by_size = ["unknown", "new", "same-age-but-bigger", "old"];
+    assert_eq!(listed(&mut screen, ITEM_PATH), by_size);
+    let text = screen.text();
+    assert!(text.contains("Test output, biggest first"), "{text}");
+    assert!(
+        text.contains("900 B Safe       unknown  unknown "),
+        "{text}"
+    );
+    assert!(text.contains("  o sort: size  "), "{text}");
+
+    screen.press('o');
+    let by_age = ["same-age-but-bigger", "old", "new", "unknown"];
+    assert_eq!(listed(&mut screen, ITEM_PATH), by_age);
+    let text = screen.text();
+    assert!(text.contains("Test output, oldest first"), "{text}");
+    assert!(text.contains("  o sort: age  "), "{text}");
+    // The cursor stays on its item.
+    assert!(screen.selected().ends_with("  unknown"));
+
+    screen.press('o');
+    assert_eq!(listed(&mut screen, ITEM_PATH), by_size);
+}
+
+#[test]
+fn ages_use_the_largest_unit_that_says_enough() {
+    const HOUR: u64 = 60 * 60;
+    const DAY: u64 = 24 * HOUR;
+    for (seconds, expected) in [
+        (0, "just now"),
+        (60, "1 minute"),
+        (HOUR - 1, "59 minutes"),
+        (HOUR, "1 hour"),
+        (DAY - 1, "23 hours"),
+        (DAY, "1 day"),
+        (60 * DAY, "60 days"),
+        (61 * DAY, "2 months"),
+        (730 * DAY, "23 months"),
+        (731 * DAY, "2 years"),
+        (3_000 * DAY, "8 years"),
+    ] {
+        let (scan, reporter) = Scan::channel(Path::new("/files"), 0);
+        let id = report_items(&reporter, &[("item", 1, None)])[0];
+        reporter.modified(id, sample::now() - Duration::from_secs(seconds));
+        let mut screen = reclaimable(scan, 80, 10);
+        screen.press('l');
+        let row = screen.selected();
+        assert!(row.contains(&format!(" {expected}  item")), "{row:?}");
+    }
+
+    // A clock that was wrong can leave times in the future.
+    let (scan, reporter) = Scan::channel(Path::new("/files"), 0);
+    let id = report_items(&reporter, &[("item", 1, None)])[0];
+    reporter.modified(id, sample::now() + Duration::from_secs(DAY));
+    let mut screen = reclaimable(scan, 80, 10);
+    screen.press('l');
+    assert!(screen.selected().contains(" just now  item"));
+}
+
+#[test]
+fn ages_are_relative_to_the_system_clock_by_default() {
+    let (scan, reporter) = Scan::channel(Path::new("/files"), 0);
+    let id = report_items(&reporter, &[("item", 1, None)])[0];
+    let two_hours_ago = SystemTime::now() - Duration::from_secs(2 * 60 * 60 + 60);
+    reporter.modified(id, two_hours_ago);
+    let mut screen = Screen::sized(scan, 80, 10);
+    screen.draw();
+    screen.press_code(TAB);
+    screen.press('l');
+    assert!(screen.selected().contains(" 2 hours  item"));
+}
+
+#[test]
+fn nothing_is_selected_automatically_or_looks_like_it() {
+    let mut screen = reclaimable(sample::reclaimable(), 80, 12);
+    let mut seen = Vec::new();
+    for key in ['l', 'j', 'k', 'o', 'h', 'j', 's'] {
+        seen.push(screen.text());
+        // Only the row at the cursor is marked.
+        screen.selected();
+        screen.press(key);
+    }
+    for text in seen {
+        let lower = text.to_lowercase();
+        for hint in ["select", "delete", "trash", "[", "✓", "✔", "●", "*"] {
+            assert!(!lower.contains(hint), "{hint:?} in\n{text}");
+        }
+    }
+
+    // Moving leaves nothing behind on the rows it passed.
+    let mut screen = reclaimable(sample::reclaimable(), 80, 12);
+    screen.press('l');
+    let before = screen.text();
+    screen.press('j');
+    assert!(screen.text() != before);
+    screen.press('k');
+    assert_eq!(screen.text(), before);
+}
+
+#[test]
+fn a_view_without_items_says_why() {
+    let mut screen = reclaimable(files([("file".into(), 1)]), 80, 10);
+    let text = screen.text();
+    assert!(text.contains("\"Nothing reclaimable found   "), "{text}");
+    assert!(text.contains("\"Total 0 B "), "{text}");
+    // There is nothing to open or sort.
+    for key in ['j', 'k', 'l', 'o', 'h'] {
+        screen.press(key);
+        assert_eq!(screen.text(), text);
+    }
+
+    let mut screen = reclaimable(sample::folder(), 80, 10);
+    let text = screen.text();
+    let message = "Nothing reclaimable found, but some folders couldn't be read ";
+    assert!(text.contains(message), "{text}");
+    assert!(text.contains("\"At least 0 B "), "{text}");
+
+    let (scan, reporter) = sample::unfinished();
+    let mut screen = reclaimable(scan, 80, 10);
+    let text = screen.text();
+    assert!(text.contains("Nothing reclaimable found yet "), "{text}");
+    assert!(text.contains("\"0 B so far "), "{text}");
+
+    drop(reporter);
+    let text = screen.text();
+    let message = "Nothing reclaimable found, but the scan is incomplete ";
+    assert!(text.contains(message), "{text}");
+}
+
+#[test]
+fn incomplete_reclaimable_sizes_never_look_complete() {
+    let (scan, reporter) = sample::reclaimable_unfinished();
+    let mut screen = reclaimable(scan, 80, 10);
+    let text = screen.text();
+    assert!(text.contains(">…  8.0 GB"), "{text}");
+    // More of any category may still turn up.
+    assert!(text.contains("\" …  2.1 GB"), "{text}");
+    assert!(text.contains("\"13.8 GB so far "), "{text}");
+
+    screen.press('l');
+    let text = screen.text();
+    let row = ">…  5.0 GB Safe       unknown  projects/engine/target/  scanning ";
+    assert!(text.contains(row), "{text}");
+    assert!(text.contains("\"8.0 GB so far "), "{text}");
+
+    drop(reporter);
+    let text = screen.text();
+    assert!(text.contains(">!  5.0 GB"), "{text}");
+    assert!(
+        text.contains("engine/target/  not fully scanned "),
+        "{text}"
+    );
+    assert!(text.contains("\"At least 8.0 GB "), "{text}");
+    screen.press('h');
+    let text = screen.text();
+    assert!(text.contains(">!  8.0 GB"), "{text}");
+    assert!(text.contains("\" !  2.1 GB"), "{text}");
+
+    // Something unreadable inside an item.
+    let (scan, reporter) = Scan::channel(Path::new("/files"), 0);
+    let item = reporter.entries(EntryId::ROOT, vec![new_entry("item", EntryKind::Folder, 5)])[0];
+    reporter.detected(item, Detection::careful(CATEGORY, None));
+    let inside = reporter.entries(item, vec![new_entry("no", EntryKind::Folder, 0)])[0];
+    reporter.folder_unreadable(inside, Unreadable::Permission);
+    reporter.folder_done(item);
+    reporter.folder_done(EntryId::ROOT);
+    reporter.finish(None);
+    let mut screen = reclaimable(scan, 80, 10);
+    assert!(screen.text().contains(">!     5 B"));
+    screen.press('l');
+    let text = screen.text();
+    assert!(text.contains(">!     5 B Careful"), "{text}");
+    assert!(text.contains("item/  partly unreadable "), "{text}");
+}
+
+#[test]
+fn reclaimable_keeps_up_with_the_scan_and_the_cursor_stays_on_its_row() {
+    let (scan, reporter) = Scan::channel(Path::new("/files"), 0);
+    let mut screen = reclaimable(scan, 80, 14);
+    assert!(screen.text().contains("Nothing reclaimable found yet"));
+
+    let ids = report_items(&reporter, &[("a", 300, None), ("b", 200, None)]);
+    assert!(screen.selected().contains("Test output  2 items"));
+    screen.press('l');
+    screen.press('j');
+    assert!(screen.selected().ends_with("  b"));
+
+    report_items(&reporter, &[("c", 400, None), ("d", 250, None)]);
+    assert_eq!(listed(&mut screen, ITEM_PATH), ["c", "a", "d", "b"]);
+    assert!(screen.selected().ends_with("  b"));
+
+    // A later check can make an item careful, or its age newer.
+    reporter.detected(ids[1], Detection::careful(CATEGORY, None));
+    reporter.modified(ids[1], sample::now());
+    let row = screen.selected();
+    assert!(row.contains("Careful   just now  b"), "{row:?}");
+
+    // Another category doesn't get in the way.
+    let other = reporter.entries(EntryId::ROOT, vec![new_entry("e", EntryKind::File, 9_000)]);
+    let detection = Detection::careful(Category::new("Other output"), None);
+    reporter.detected(other[0], detection);
+    assert_eq!(listed(&mut screen, ITEM_PATH), ["c", "a", "d", "b"]);
+    screen.press('h');
+    assert_eq!(listed(&mut screen, 22), ["Other output", "Test output"]);
+    assert!(screen.selected().contains("Test output"));
+}
+
+#[test]
+fn items_that_turn_out_not_to_be_reclaimable_disappear() {
+    let (scan, reporter) = Scan::channel(Path::new("/files"), 0);
+    let ids = report_items(
+        &reporter,
+        &[("a", 300, None), ("b", 200, None), ("c", 100, None)],
+    );
+    let mut screen = reclaimable(scan, 80, 14);
+    screen.press('l');
+    screen.press('j');
+
+    reporter.protected(ids[1], Protection::WithContents);
+    assert_eq!(listed(&mut screen, ITEM_PATH), ["a", "c"]);
+    assert!(screen.selected().ends_with("  c"));
+    reporter.protected(ids[2], Protection::WithContents);
+    assert!(screen.selected().ends_with("  a"));
+    reporter.protected(ids[0], Protection::WithContents);
+    let text = screen.text();
+    assert!(text.contains("Reclaimable in /files"), "{text}");
+    assert!(text.contains("Nothing reclaimable found yet"), "{text}");
+}
+
+#[test]
+fn many_items_scroll_and_are_sorted_in_now_and_then() {
+    let (scan, reporter) = Scan::channel(Path::new("/files"), 0);
+    let names: Vec<_> = (0..30_000).map(|n| format!("item-{n}")).collect();
+    let items: Vec<_> = names
+        .iter()
+        .zip(1_000..)
+        .map(|(name, size)| (name.as_str(), size, Some(size)))
+        .collect();
+    report_items(&reporter, &items);
+    let mut screen = Screen::sized(scan, 80, 14);
+    while screen.app.update() {}
+    screen.press_code(TAB);
+    assert!(screen.selected().contains("Test output  30,000 items"));
+    screen.press('l');
+    for n in (29_900..30_000).rev() {
+        assert!(screen.selected().ends_with(&format!("  item-{n}")));
+        screen.press('j');
+    }
+
+    let screen_top = |screen: &mut Screen| {
+        for _ in 0..200 {
+            screen.press('k');
+        }
+        screen.top_row()
+    };
+    screen_top(&mut screen);
+    // Sorting starts the wait for the next time.
+    screen.press('o');
+    screen.press('o');
+    report_items(&reporter, &[("late", 50_000, None)]);
+    // Sorting it in at once every time would hold up a long scan.
+    assert!(!screen_top(&mut screen).contains(" late "));
+    screen.wait_for(" late ");
+
+    report_items(&reporter, &[("last", 60_000, None)]);
+    drop(reporter);
+    screen.wait_for(" last ");
+}
+
+#[test]
+fn narrow_and_low_windows_keep_what_matters_most() {
+    let mut screen = reclaimable(sample::reclaimable(), 45, 5);
+    screen.press('l');
+    screen.assert_rows(&[
+        "Rust build output, biggest first             ",
+        ">   5.0 GB Safe        3 days  …ngine/target/",
+        "    3.0 GB Careful    2 years  …chive/target/",
+        "Scan finished: 33 items, 21.8 GB found       ",
+        "Total 8.0 GB  s summary  o sort: size  q quit",
+    ]);
+
+    let mut screen = reclaimable(sample::reclaimable(), 30, 3);
+    screen.press('l');
+    screen.assert_rows(&[
+        "Rust build output, biggest fi…",
+        ">   5.0 GB Safe    …ne/target/",
+        "Total 8.0 GB            q quit",
+    ]);
+
+    let (scan, _reporter) = sample::reclaimable_unfinished();
+    let mut screen = reclaimable(scan, 30, 1);
+    screen.assert_rows(&["Reclaimable in /samp… 13.8 GB…"]);
+}
+
+#[test]
+fn unprintable_text_in_reclaimable_never_reaches_the_terminal() {
+    let (scan, reporter) = Scan::channel(Path::new("/fi\u{1b}les"), 0);
+    let item = vec![new_entry("esc\u{1b}[31m\u{202e}", EntryKind::File, 1)];
+    let item = reporter.entries(EntryId::ROOT, item)[0];
+    let evidence = Evidence::new("pro\u{1b}of");
+    reporter.detected(item, Detection::safe(CATEGORY, evidence));
+    let mut screen = reclaimable(scan, 80, 12);
+    let text = screen.text();
+    assert!(text.contains("Reclaimable in /fi\u{fffd}les "), "{text}");
+
+    screen.press('l');
+    let text = screen.text();
+    assert!(!text.contains(['\u{1b}', '\u{202e}']), "{text}");
+    assert!(text.contains("  esc\u{fffd}[31m\u{fffd} "), "{text}");
+    assert!(text.contains("Evidence: pro\u{fffd}of "), "{text}");
+}
+
+#[test]
+fn paths_are_full_only_where_the_scanned_folder_says_nothing() {
+    // Locations far apart, as in a Cache Check.
+    let (scan, reporter) = Scan::channel(Path::new("/"), 0);
+    report_items(
+        &reporter,
+        &[("/Users/sam/.cargo", 2, None), ("/opt/cache", 1, None)],
+    );
+    let mut screen = reclaimable(scan, 80, 12);
+    screen.press('l');
+    let paths = ["/Users/sam/.cargo", "/opt/cache"];
+    assert_eq!(listed(&mut screen, ITEM_PATH), paths);
+
+    // The scanned folder can be an item itself.
+    let (scan, reporter) = Scan::channel(Path::new("/shop/node_modules"), 5);
+    let detection = Detection::safe(CATEGORY, Evidence::new("package.json"));
+    reporter.detected(EntryId::ROOT, detection);
+    let mut screen = reclaimable(scan, 80, 12);
+    screen.press('l');
+    assert_eq!(listed(&mut screen, ITEM_PATH), ["/shop/node_modules/"]);
+}
+
+#[test]
+fn categories_are_marked_when_unreadable_folders_could_hold_more() {
+    let (scan, reporter) = Scan::channel(Path::new("/files"), 0);
+    report_items(&reporter, &[("item", 5, None)]);
+    let locked = reporter.entries(EntryId::ROOT, vec![new_entry("no", EntryKind::Folder, 0)]);
+    reporter.folder_unreadable(locked[0], Unreadable::Permission);
+    reporter.folder_done(EntryId::ROOT);
+    reporter.finish(None);
+    let mut screen = reclaimable(scan, 80, 10);
+
+    assert!(screen.text().contains(">!     5 B"));
+    screen.press('l');
+    // The item itself was read completely.
+    let text = screen.text();
+    assert!(text.contains(">      5 B Safe"), "{text}");
+    assert!(text.contains("\"At least 5 B "), "{text}");
+}
+
+#[test]
+fn a_scrolled_list_stays_where_it_is_when_switching_and_when_results_arrive() {
+    let (scan, reporter) = Scan::channel(Path::new("/files"), 0);
+    let names: Vec<_> = (0..30).map(|n| format!("item-{n}")).collect();
+    let items: Vec<_> = names
+        .iter()
+        .zip(0..)
+        .map(|(name, n)| (name.as_str(), 900 - n, None))
+        .collect();
+    report_items(&reporter, &items);
+    let mut screen = reclaimable(scan, 80, 14);
+    screen.press('l');
+    // Off the bottom row, so that the cursor alone doesn't decide what shows.
+    for key in "j".repeat(20).chars().chain("kkk".chars()) {
+        screen.press(key);
+        screen.draw();
+    }
+    let before = listed(&mut screen, ITEM_PATH);
+    assert!(screen.selected().ends_with("  item-17"));
+    // Below the nine items is more about the one at the cursor.
+    assert_eq!(before[..9], names[12..=20]);
+
+    screen.press_code(TAB);
+    screen.draw();
+    screen.press_code(TAB);
+    assert_eq!(listed(&mut screen, ITEM_PATH), before);
+
+    report_items(&reporter, &[("small", 1, None)]);
+    assert_eq!(listed(&mut screen, ITEM_PATH), before);
+    assert!(screen.selected().ends_with("  item-17"));
 }
