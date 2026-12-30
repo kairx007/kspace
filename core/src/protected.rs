@@ -100,6 +100,7 @@ const HOME_FOLDERS: &[&str] = &[
     "",
     ".Trash",
     ".aws",
+    ".cache",
     ".config",
     ".kube",
     ".local",

@@ -9,9 +9,12 @@ use std::{error, fmt, fs, io, thread};
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
 
+use crate::check::{Environment, Locations};
 use crate::classify::{Classifier, Folder, Listed};
 use crate::cloud;
 use crate::mac::{Boundaries, Boundary, Mac};
+use crate::places::Places;
+use crate::protected::Protected;
 use crate::reporter::{NewEntry, Reporter};
 use crate::scan::Scan;
 use crate::tree::{DiskKind, EntryId, EntryKind};
@@ -118,21 +121,54 @@ pub(crate) fn walk(
     mac: &Mac,
     is_cloud_only: impl Fn(&Stat) -> bool + Sync,
 ) {
-    let whole_mac = mac.is_root(&root);
+    walk_from(root, None, reporter, mac, is_cloud_only);
+}
+
+/// Like [`walk`], but for a Cache Check.
+pub(crate) fn walk_caches(
+    environment: &Environment,
+    reporter: &Reporter,
+    mac: &Mac,
+    is_cloud_only: impl Fn(&Stat) -> bool + Sync,
+) {
+    let root = mac.root().to_path_buf();
+    walk_from(root, Some(environment), reporter, mac, is_cloud_only);
+}
+
+/// With an environment, this scans the locations of developer caches instead
+/// of what is inside `root`.
+fn walk_from(
+    root: PathBuf,
+    environment: Option<&Environment>,
+    reporter: &Reporter,
+    mac: &Mac,
+    is_cloud_only: impl Fn(&Stat) -> bool + Sync,
+) {
+    let whole_mac = mac.is_root(&root) && environment.is_none();
     let boundaries = mac.boundaries(&root);
     // Classifying the root reads the disk, which the caller's thread may not
     // do without downloading.
     let prepared = thread::scope(|scope| {
         let prepare = scope.spawn(|| {
             cloud::forbid_downloads().ok()?;
-            let classifier = Classifier::new(reporter, mac);
+            let protected = Protected::read(mac);
+            let Some(environment) = environment else {
+                let places = Places::usual(mac, &protected);
+                let classifier = Classifier::new(reporter, mac, protected, places);
+                let root = classifier.root(root);
+                return Some((classifier, root, None));
+            };
+            let mut locations = Locations::find(environment, mac, &protected);
+            let places = std::mem::take(&mut locations.places);
+            let classifier = Classifier::new(reporter, mac, protected, places);
+            let locations = locations.choose(&classifier);
             let root = classifier.root(root);
-            Some((classifier, root))
+            Some((classifier, root, Some(locations)))
         });
         prepare.join().expect("preparing a scan doesn't panic")
     });
     // The scan fails, because the reporter goes away without finishing it.
-    let Some((classifier, root)) = prepared else {
+    let Some((classifier, root, locations)) = prepared else {
         return;
     };
     let walk = Walk {
@@ -141,6 +177,7 @@ pub(crate) fn walk(
         boundaries,
         is_cloud_only,
         classifier,
+        locations,
         folders: Folders::new(root),
         linked: Mutex::default(),
     };
@@ -168,6 +205,8 @@ struct Walk<'a, C> {
     boundaries: Boundaries,
     is_cloud_only: C,
     classifier: Classifier<'a>,
+    /// What to report as being in the root, instead of what is there.
+    locations: Option<Vec<PathBuf>>,
     folders: Folders,
     /// Device and inode of every file seen that has several hard links.
     linked: Mutex<HashSet<(i32, u64)>>,
@@ -202,6 +241,10 @@ impl<C: Fn(&Stat) -> bool> Walk<'_, C> {
     /// Reports what is directly inside a folder and queues the folders among
     /// it. Stops early if the scan is cancelled.
     fn read(&self, folder: &Arc<Folder>) -> rustix::io::Result<Read> {
+        if let (EntryId::ROOT, Some(locations)) = (folder.id, &self.locations) {
+            self.report(folder, self.locate(locations));
+            return Ok(Read::Everything);
+        }
         // Any link in the path took a folder's place after it was listed.
         // Refusing it keeps the scan inside the scanned folder.
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW_ANY;
@@ -268,42 +311,111 @@ impl<C: Fn(&Stat) -> bool> Walk<'_, C> {
         name: &CStr,
         boundary: &Boundary,
     ) -> rustix::io::Result<Option<Found>> {
-        let kind = match boundary {
-            Boundary::Enter => return self.look(folder, name).map(Some),
-            Boundary::Repeated => return Ok(None),
-            Boundary::Empty => EntryKind::Folder,
-            Boundary::Skip(kind) => EntryKind::SkippedDisk(*kind),
+        if *boundary == Boundary::Enter {
+            return self.look(folder, name).map(Some);
+        }
+        let kind = self.left_alone(boundary);
+        Ok(kind.map(|kind| Found::unopened(os_str(name), kind)))
+    }
+
+    /// What to show for a folder that isn't entered. `None` for nothing.
+    fn left_alone(&self, boundary: &Boundary) -> Option<EntryKind> {
+        match boundary {
+            Boundary::Enter | Boundary::Repeated => None,
+            Boundary::Empty => Some(EntryKind::Folder),
+            Boundary::Skip(kind) => Some(EntryKind::SkippedDisk(*kind)),
             Boundary::SkipDevice { device, otherwise } => {
-                EntryKind::SkippedDisk(self.mac.disk_kind(device).unwrap_or(*otherwise))
+                let kind = self.mac.disk_kind(device).unwrap_or(*otherwise);
+                Some(EntryKind::SkippedDisk(kind))
             }
+        }
+    }
+
+    /// Looks at the locations, which have their full paths for names. Leaves
+    /// out what is inside another, or the same.
+    fn locate(&self, locations: &[PathBuf]) -> Vec<Found> {
+        let mut paths = Vec::new();
+        let mut disks = Vec::new();
+        for path in locations {
+            match self.disk_around(path) {
+                None => paths.push(path.as_path()),
+                Some(disk) => disks.push(disk),
+            }
+        }
+        // Compared by identity, as a folder can have several paths.
+        let identity = |path: &Path| {
+            let stat = rustix::fs::lstat(path).ok()?;
+            Some((stat.st_dev, stat.st_ino))
         };
-        Ok(Some(Found::unopened(name, kind)))
+        let all: HashSet<_> = paths.iter().filter_map(|path| identity(path)).collect();
+        // Looks only at the folders around it, as a disk may not answer.
+        let is_inside = |path: &Path| {
+            let mut around = path.ancestors().skip(1).filter_map(identity);
+            around.any(|folder| all.contains(&folder))
+        };
+        let mut known = HashSet::new();
+        let mut found = Vec::new();
+        for path in paths {
+            let Ok(stat) = rustix::fs::lstat(path) else {
+                continue;
+            };
+            if known.insert((stat.st_dev, stat.st_ino)) && !is_inside(path) {
+                found.push(self.found(path.as_os_str(), stat));
+            }
+        }
+        let mut named = HashSet::new();
+        for (path, boundary) in disks {
+            if *boundary != Boundary::Empty
+                && named.insert(path)
+                && !is_inside(path)
+                && let Some(kind) = self.left_alone(boundary)
+            {
+                found.push(Found::unopened(path.as_os_str(), kind));
+            }
+        }
+        found
+    }
+
+    /// Where the disk is attached that holds a location, if it isn't scanned.
+    fn disk_around<'p>(&self, path: &'p Path) -> Option<(&'p Path, &Boundary)> {
+        let inside_root = path.ancestors().take_while(|path| !self.mac.is_root(path));
+        let disks = inside_root.filter_map(|path| {
+            let boundary = self
+                .boundaries
+                .inside(path.parent()?)?
+                .get(path.file_name()?)?;
+            let entered = matches!(boundary, Boundary::Enter | Boundary::Repeated);
+            (!entered).then_some((path, boundary))
+        });
+        // The outermost counts, as in a scan on its way down.
+        disks.last()
     }
 
     fn look(&self, folder: &Dir, name: &CStr) -> rustix::io::Result<Found> {
         let stat = rustix::fs::statat(folder.fd()?, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        Ok(self.found(os_str(name), stat))
+    }
+
+    fn found(&self, name: &OsStr, stat: Stat) -> Found {
         let kind = kind_of(FileType::from_raw_mode(stat.st_mode));
         if kind == EntryKind::Folder && !self.boundaries.covers(stat.st_dev) {
-            return Ok(Found::unopened(
-                name,
-                EntryKind::SkippedDisk(DiskKind::Other),
-            ));
+            return Found::unopened(name, EntryKind::SkippedDisk(DiskKind::Other));
         }
         let already_counted = kind != EntryKind::Folder && stat.st_nlink > 1 && {
             let mut linked = self.linked.lock().expect("no panics while adding");
             !linked.insert((stat.st_dev, stat.st_ino))
         };
         let cloud_only = (self.is_cloud_only)(&stat);
-        Ok(Found {
+        Found {
             entry: NewEntry {
-                name: os_str(name).into(),
+                name: name.into(),
                 kind,
                 size: if already_counted { 0 } else { allocated(&stat) },
                 cloud_only,
             },
             open: kind == EntryKind::Folder && !cloud_only,
             stat: Some(stat),
-        })
+        }
     }
 }
 
@@ -324,10 +436,10 @@ struct Found {
 
 impl Found {
     /// Something left alone, known only by name.
-    fn unopened(name: &CStr, kind: EntryKind) -> Self {
+    fn unopened(name: &OsStr, kind: EntryKind) -> Self {
         Self {
             entry: NewEntry {
-                name: os_str(name).into(),
+                name: name.into(),
                 kind,
                 size: 0,
                 cloud_only: false,

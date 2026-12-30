@@ -5,7 +5,11 @@ use std::fs::{DirEntry, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::places::{Places, Tool};
 use crate::tree::EntryKind;
+
+/// See <https://bford.info/cachedir/>.
+pub(crate) const CACHE_TAG: &str = "CACHEDIR.TAG";
 
 /// How careful to be with an item, from the least strict to the strictest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -122,6 +126,8 @@ pub struct Candidate<'a> {
     /// Kept because every detector asks for it, for every entry of a scan.
     name: &'a OsStr,
     kind: EntryKind,
+    /// `None` if nothing is known about places.
+    places: Option<&'a Places>,
 }
 
 impl<'a> Candidate<'a> {
@@ -131,6 +137,14 @@ impl<'a> Candidate<'a> {
             path,
             name: path.file_name().unwrap_or_default(),
             kind,
+            places: None,
+        }
+    }
+
+    pub(crate) fn with_places(self, places: &'a Places) -> Self {
+        Self {
+            places: Some(places),
+            ..self
         }
     }
 
@@ -185,6 +199,39 @@ impl<'a> Candidate<'a> {
             }
         }
         found
+    }
+
+    /// Whether the candidate is a folder that directly holds a folder of this
+    /// name. Symbolic links don't count.
+    pub fn has_folder_inside(&self, name: &str) -> bool {
+        let inside = || self.path.join(name).symlink_metadata();
+        self.kind == EntryKind::Folder && inside().is_ok_and(|metadata| metadata.is_dir())
+    }
+
+    /// Whether the candidate is a folder with the file that many tools leave in
+    /// their caches, and `tool` says in it that it was the one.
+    pub(crate) fn is_tagged_by(&self, tool: &str) -> bool {
+        let tag = read_mark(&self.path.join(CACHE_TAG)).unwrap_or_default();
+        let text = String::from_utf8_lossy(&tag);
+        self.kind == EntryKind::Folder && text.contains(&format!("created by {tool}"))
+    }
+
+    /// Whether this is directly inside a folder in which every program keeps a
+    /// cache of its own, such as `~/Library/Caches`.
+    pub(crate) fn is_app_cache(&self) -> bool {
+        // Compared as text, because this is asked for every entry of a scan.
+        let folder = self.folder().as_os_str();
+        let mut general = self.places.iter().flat_map(|places| &places.general);
+        general.any(|general| general.as_os_str() == folder)
+    }
+
+    /// Whether this is a folder that a variable, or a link in the usual place,
+    /// says is this tool's cache. It may have any name, and hold anything.
+    pub(crate) fn is_named_cache(&self, tool: Tool) -> bool {
+        let mut named = self.places.iter().flat_map(|places| &places.named);
+        self.kind == EntryKind::Folder
+            && named
+                .any(|(whose, named)| *whose == tool && named.as_os_str() == self.path.as_os_str())
     }
 }
 

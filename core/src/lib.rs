@@ -5,9 +5,13 @@
 //! does so through a [`Reporter`], so sample data and the real disk look the
 //! same to the caller.
 //!
+//! [`check_caches`] starts a [`Scan`] too, of the places where developer tools
+//! keep their caches instead of one folder.
+//!
 //! A [`Detector`] recognises one kind of reclaimable item. What it finds is
 //! reported like everything else, and read with [`Scan::reclaimable`].
 
+mod check;
 mod classify;
 mod cloud;
 mod detector;
@@ -17,6 +21,7 @@ mod git;
 mod mac;
 mod memo;
 mod outside;
+mod places;
 mod programs;
 mod protected;
 mod reclaimable;
@@ -25,6 +30,7 @@ pub mod sample;
 mod scan;
 mod tree;
 
+pub use check::check_caches;
 pub use detector::{Candidate, Category, Detection, Detector, Evidence, Level};
 pub use disk::{StartError, scan};
 pub use reclaimable::{Protection, Reclaimable};
