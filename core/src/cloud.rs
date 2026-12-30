@@ -6,9 +6,9 @@
 //! the folder that holds it does not.
 
 use std::ffi::c_int;
-use std::fs::Metadata;
 use std::io;
-use std::os::macos::fs::MetadataExt;
+
+use rustix::fs::Stat;
 
 // From <sys/stat.h> and <sys/resource.h>.
 const SF_DATALESS: u32 = 0x4000_0000;
@@ -23,8 +23,8 @@ unsafe extern "C" {
 }
 
 /// Whether an entry's contents are in the cloud and not on this Mac.
-pub(crate) fn is_cloud_only(metadata: &Metadata) -> bool {
-    metadata.st_flags() & SF_DATALESS != 0
+pub(crate) fn is_cloud_only(stat: &Stat) -> bool {
+    stat.st_flags & SF_DATALESS != 0
 }
 
 /// Makes macOS refuse, with [`io::ErrorKind::Deadlock`], whatever would make

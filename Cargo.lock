@@ -548,6 +548,7 @@ dependencies = [
 name = "kspace-core"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "tempfile",
 ]
 
