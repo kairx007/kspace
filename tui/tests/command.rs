@@ -8,7 +8,10 @@ use std::process::{Command, Stdio};
 
 /// Runs `kspace` and returns its exit code, output and errors.
 fn kspace<S: AsRef<OsStr>>(arguments: impl IntoIterator<Item = S>) -> (i32, String, String) {
-    run(Command::new(env!("CARGO_BIN_EXE_kspace")).args(arguments))
+    // Keeps it away from the home folder of whoever runs this.
+    let home = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kspace"));
+    run(command.env_clear().env("HOME", home.path()).args(arguments))
 }
 
 fn run(command: &mut Command) -> (i32, String, String) {
@@ -120,7 +123,9 @@ fn dev_means_a_folder_only_when_written_as_one() {
 fn help_that_nobody_reads_is_no_crash() {
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
+    let home = tempfile::tempdir().unwrap();
     let ended = Command::new(env!("CARGO_BIN_EXE_kspace"))
+        .env("HOME", home.path())
         .arg("--help")
         .stdout(writer)
         .output()
