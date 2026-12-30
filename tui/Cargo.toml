@@ -1,0 +1,17 @@
+[package]
+name = "kspace-tui"
+description = "Terminal interface for kspace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "kspace"
+path = "src/main.rs"
+
+[dependencies]
+kspace-core.workspace = true
+ratatui.workspace = true
