@@ -14,6 +14,8 @@ const LSOF: &str = "/usr/sbin/lsof";
 #[derive(Debug)]
 pub(super) struct OpenFiles {
     files: Vec<OpenFile>,
+    /// The inodes of files on a disk that `lsof` didn't tell.
+    half_known: HashSet<u64>,
     /// Whether there may be more.
     partly: bool,
 }
@@ -40,6 +42,7 @@ impl OpenFiles {
             }
             Err(_) => Self {
                 files: Vec::new(),
+                half_known: HashSet::new(),
                 partly: true,
             },
         }
@@ -49,6 +52,7 @@ impl OpenFiles {
     /// program come before those about its files.
     fn parse(printed: &str) -> Self {
         let mut files = Vec::new();
+        let mut half_known = HashSet::new();
         let mut any_program = false;
         let mut partly = false;
         let mut own = false;
@@ -80,6 +84,9 @@ impl OpenFiles {
                         device,
                         inode,
                     }),
+                    (Ok(inode), None) if !own => {
+                        half_known.insert(inode);
+                    }
                     (Ok(_), _) => {}
                     (Err(_), _) => partly = true,
                 },
@@ -88,6 +95,7 @@ impl OpenFiles {
         }
         Self {
             files,
+            half_known,
             partly: partly || !any_program,
         }
     }
@@ -104,7 +112,10 @@ impl OpenFiles {
             let programs = programs.into_iter().collect();
             warnings.push(Warning::InUse { programs });
         }
-        if self.partly {
+        let half_known = inside
+            .iter()
+            .any(|(_, inode)| self.half_known.contains(inode));
+        if self.partly || half_known {
             warnings.push(Warning::UseUnknown);
         }
         warnings

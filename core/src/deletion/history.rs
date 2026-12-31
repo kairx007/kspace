@@ -32,8 +32,9 @@
 //!
 //! So each item has one line with a result other than `started`. If it has
 //! only `started`, kspace or the Mac stopped before the end, or the result
-//! couldn't be written, and any of the item may be gone. An item that kspace
-//! never turned to, because the deletion was stopped, is `refused` without
+//! couldn't be written, and any of the item may be gone. The rest may be in the
+//! same folder under a name with `.kspace-deleting-` in it, which an item has
+//! while it is deleted permanently. An item that kspace never turned to, because the deletion was stopped, is `refused` without
 //! having `started`.
 //!
 //! A line that isn't valid JSON was cut short, by a full disk or a crash. Skip

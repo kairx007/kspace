@@ -4,15 +4,20 @@
 //! Rules are followed name by name on the way down from the root, so that a
 //! folder far from any rule costs nothing. Whatever a rule names is also
 //! recognised by its identity on the disk, which stays the same whichever
-//! path, link or letter case leads there.
+//! path, link or letter case leads there. On a network share it is recognised
+//! by its path alone, as a server that doesn't answer could hold everything up.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::path::Path;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
 
-use rustix::fs::Stat;
+use rustix::fs::{FileType, Stat};
 
+use crate::git::index::comparable;
 use crate::mac::Mac;
+use crate::places::{Resolved, resolve};
 use crate::reclaimable::Protection;
 
 /// Folders of which only the folder itself is protected. `*` stands for any
@@ -152,7 +157,7 @@ const SOFTWARE: [&str; 5] = ["applications", "library", "nix", "opt", "usr"];
 pub(crate) struct Protected {
     rules: Vec<Rule>,
     /// Device and inode of what the rules name.
-    known: HashMap<(i32, u64), RuleId>,
+    known: HashMap<(i32, u64), Vec<RuleId>>,
 }
 
 type RuleId = usize;
@@ -162,13 +167,18 @@ const ROOT: RuleId = 0;
 /// Any home folder.
 const HOME: RuleId = 1;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Rule {
     protection: Option<Protection>,
-    /// By name in lowercase, as letter case makes no difference on most disks.
-    inside: HashMap<String, RuleId>,
+    /// By [`comparable`] name, as letter case makes no difference on most
+    /// disks, nor do some letters. Names with letters it doesn't know count as
+    /// the same, so a rule for one, which only a moved key folder can bring,
+    /// protects the others too.
+    inside: HashMap<Box<[u8]>, RuleId>,
     /// For every other name.
     any: Option<RuleId>,
+    /// Others that hold for the same place, as a key folder was moved there.
+    also: Vec<RuleId>,
 }
 
 /// Where an entry is, as far as the rules are concerned. Empty for most.
@@ -198,21 +208,124 @@ impl Protected {
         }
         // The Data volume is laid out like the root.
         let volumes = protected.rule(ROOT, "System/Volumes");
-        protected.rules[volumes].inside.insert("data".into(), ROOT);
+        protected.rules[volumes]
+            .inside
+            .insert(comparable(b"data"), ROOT);
 
-        for (start, folder, paths) in [
-            (ROOT, Some(mac.root()), [SYSTEM_FOLDERS, SYSTEM_FILES]),
-            (HOME, mac.home(), [HOME_FOLDERS, HOME_FILES]),
-        ] {
-            let Some(folder) = folder else { continue };
-            for path in paths.into_iter().flatten().filter(|p| !p.contains('*')) {
-                let rule = protected.rule(start, path);
-                for stat in identities(&folder.join(path), mac) {
-                    protected.known.insert((stat.st_dev, stat.st_ino), rule);
+        let mut parents = HashMap::new();
+        let root = mac.root().to_path_buf();
+        protected.recognise(
+            &root,
+            ROOT,
+            [SYSTEM_FOLDERS, SYSTEM_FILES],
+            mac,
+            &mut parents,
+        );
+        for home in homes(mac) {
+            match resolve(&home, mac) {
+                Some(Resolved::Local(real)) => {
+                    let paths = [HOME_FOLDERS, HOME_FILES];
+                    protected.recognise(&real, HOME, paths, mac, &mut parents);
                 }
+                Some(Resolved::OnShare { path, .. }) => protected.add(&path, HOME, mac),
+                Some(Resolved::Hidden(_)) | None => {}
             }
         }
         protected
+    }
+
+    /// Finds what the rules for a folder name in the one at `folder`, wherever
+    /// links lead. `parents` remembers where the folders around those are.
+    fn recognise(
+        &mut self,
+        folder: &Path,
+        start: RuleId,
+        paths: [&[&str]; 2],
+        mac: &Mac,
+        parents: &mut HashMap<PathBuf, Option<Resolved>>,
+    ) {
+        for path in paths.into_iter().flatten().filter(|p| !p.contains('*')) {
+            let rule = self.rule(start, path);
+            // Joining an empty path would add a slash.
+            let full = match *path {
+                "" => folder.to_path_buf(),
+                path => folder.join(path),
+            };
+            let (Some(around), Some(name)) = (full.parent(), full.file_name()) else {
+                self.know(&full, rule);
+                continue;
+            };
+            let around = parents
+                .entry(around.into())
+                .or_insert_with(|| resolve(around, mac));
+            let itself = match around {
+                Some(Resolved::Local(around)) => around.join(name),
+                Some(Resolved::OnShare { path, .. }) => {
+                    let path = path.join(name);
+                    self.add(&path, rule, mac);
+                    continue;
+                }
+                Some(Resolved::Hidden(_)) | None => continue,
+            };
+            if !mac.is_local(&itself) {
+                self.add(&itself, rule, mac);
+                continue;
+            }
+            // Someone may have moved a key folder and left a link.
+            if self.know(&itself, rule) {
+                match resolve(&itself, mac) {
+                    Some(Resolved::Local(real)) => {
+                        self.know(&real, rule);
+                    }
+                    Some(Resolved::OnShare { path, .. }) => self.add(&path, rule, mac),
+                    Some(Resolved::Hidden(_)) | None => {}
+                }
+            }
+        }
+    }
+
+    /// Remembers which file or folder is at `path`, and tells whether it is a
+    /// link.
+    fn know(&mut self, path: &Path, rule: RuleId) -> bool {
+        let Ok(stat) = rustix::fs::lstat(path) else {
+            return false;
+        };
+        let rules = self.known.entry((stat.st_dev, stat.st_ino)).or_default();
+        if !rules.contains(&rule) {
+            rules.push(rule);
+        }
+        FileType::from_raw_mode(stat.st_mode) == FileType::Symlink
+    }
+
+    /// Makes a rule hold at another path too, without looking there.
+    fn add(&mut self, path: &Path, rule: RuleId, mac: &Mac) {
+        let Ok(inside) = path.strip_prefix(mac.root()) else {
+            return;
+        };
+        let mut at = ROOT;
+        for name in inside.components() {
+            let Component::Normal(name) = name else {
+                continue;
+            };
+            let name = comparable(name.as_bytes());
+            let current = &self.rules[at];
+            at = match current.inside.get(&name) {
+                Some(&next) => next,
+                None => {
+                    // What held for this name before still does.
+                    let whole = current.protection == Some(Protection::WithContents);
+                    let before = current.any.or(whole.then_some(at));
+                    let new = before.map(|id| self.rules[id].clone());
+                    let id = self.rules.len();
+                    self.rules.push(new.unwrap_or_default());
+                    self.rules[at].inside.insert(name, id);
+                    id
+                }
+            };
+        }
+        if at != rule && !self.rules[at].also.contains(&rule) {
+            self.rules[at].also.push(rule);
+        }
     }
 
     /// The rule for `path`, seen from another rule. Creates it if need be.
@@ -224,7 +337,10 @@ impl Protected {
                 let inside = &mut self.rules[rule];
                 let next = match name {
                     "*" => *inside.any.get_or_insert(new),
-                    name => *inside.inside.entry(name.to_lowercase()).or_insert(new),
+                    name => *inside
+                        .inside
+                        .entry(comparable(name.as_bytes()))
+                        .or_insert(new),
                 };
                 if next == new {
                     self.rules.push(Rule::default());
@@ -252,16 +368,20 @@ impl Protected {
     pub(crate) fn enter(&self, folder: &Place, name: &OsStr, stat: Option<Stat>) -> Place {
         let mut place = Vec::new();
         if !folder.0.is_empty() {
-            let name = name.to_string_lossy().to_lowercase();
+            let name = comparable(name.as_bytes());
             for &id in &folder.0 {
                 let rule = &self.rules[id];
                 let whole = rule.protection == Some(Protection::WithContents);
                 let inside = rule.inside.get(&name).copied().or(rule.any);
-                place.extend(inside.or(whole.then_some(id)));
+                if let Some(next) = inside.or(whole.then_some(id)) {
+                    place.push(next);
+                    place.extend(&self.rules[next].also);
+                }
             }
         }
         if let Some(stat) = stat {
-            place.extend(self.known.get(&(stat.st_dev, stat.st_ino)));
+            let known = self.known.get(&(stat.st_dev, stat.st_ino));
+            place.extend(known.into_iter().flatten());
         }
         Place(place)
     }
@@ -297,24 +417,21 @@ impl Protected {
     }
 }
 
-/// The metadata of what is at `path` and, if that is a link, of what it leads
-/// to, as someone may have moved a key folder and left a link.
-fn identities(path: &Path, mac: &Mac) -> impl Iterator<Item = Stat> {
-    let itself = rustix::fs::lstat(path).ok();
-    // A link can lead to another, but not more often than macOS allows.
-    let links = std::iter::successors(Some(path.to_path_buf()), |path| {
-        let target = std::fs::read_link(path).ok()?;
-        Some(path.with_file_name(target))
-    });
-    let all_local = links.skip(1).take(32).all(|target| mac.is_local(&target));
-    let target = all_local.then(|| rustix::fs::stat(path).ok()).flatten();
-    itself.into_iter().chain(target)
+/// Every home folder there may be: those of all users, and the user's own,
+/// which can be anywhere.
+fn homes(mac: &Mac) -> impl Iterator<Item = PathBuf> {
+    let users = mac.root().join("Users");
+    let list = mac
+        .is_local(&users)
+        .then(|| fs::read_dir(users).ok())
+        .flatten();
+    let list = list.into_iter().flatten().flatten().map(|user| user.path());
+    list.chain(mac.home().map(Path::to_path_buf))
 }
 
 /// Needs a pretend Mac, which only tests inside the crate can pass in.
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::os::unix::fs::symlink;
 
     use super::*;

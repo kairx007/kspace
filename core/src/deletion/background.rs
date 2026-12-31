@@ -137,8 +137,11 @@ impl CheckReporter {
 pub struct Deletion {
     requests: Vec<Request>,
     outcomes: Vec<Option<Outcome>>,
-    /// The item being deleted, and how much of it is gone, in bytes.
-    current: Option<(usize, u64)>,
+    /// How much of each item was removed, in bytes. `None` if nothing was said
+    /// about that.
+    removed: Vec<Option<u64>>,
+    /// The item being deleted.
+    current: Option<usize>,
     freed: Option<u64>,
     history_problem: Option<String>,
     /// `None` once finished.
@@ -173,6 +176,7 @@ impl Deletion {
         let deletion = Self {
             requests: requests.to_vec(),
             outcomes: vec![None; requests.len()],
+            removed: vec![None; requests.len()],
             current: None,
             freed: None,
             history_problem: None,
@@ -221,9 +225,10 @@ impl Deletion {
         let (done, mut space) = ended.fold((0, 0), |(done, space), result| {
             (done + 1, space + result.request.item().size())
         });
-        let current = self.current.map(|(index, removed)| {
+        let current = self.current.map(|index| {
             let request = &self.requests[index];
             // It may have grown since the scan.
+            let removed = self.removed[index].unwrap_or_default();
             space += removed.min(request.item().size());
             request
         });
@@ -247,11 +252,12 @@ impl Deletion {
             deleted: 0,
             freed: self.freed,
         };
-        for result in self.results() {
+        for (result, removed) in self.results().zip(&self.removed) {
             let size = result.request.item().size();
             match result.outcome {
                 Some(Outcome::Trashed) => space.in_trash += size,
-                Some(outcome) => space.deleted += outcome.deleted(size),
+                // Other hard links can still hold much of the size.
+                Some(outcome) => space.deleted += outcome.deleted(removed.unwrap_or(size)),
                 None => {}
             }
         }
@@ -268,16 +274,16 @@ impl Deletion {
         match received {
             Received::Report(Report::Started(index)) => {
                 self.fail_current();
-                self.current = Some((index, 0));
+                self.current = Some(index);
             }
             Received::Report(Report::Removed(size)) => {
-                if let Some((_, removed)) = &mut self.current {
-                    *removed += size;
+                if let Some(index) = self.current {
+                    *self.removed[index].get_or_insert(0) += size;
                 }
             }
             Received::Report(Report::Ended(index, outcome)) => {
                 self.outcomes[index] = Some(outcome);
-                self.current.take_if(|(current, _)| *current == index);
+                self.current.take_if(|current| *current == index);
             }
             Received::Report(Report::HistoryProblem(problem)) => {
                 self.history_problem.get_or_insert(problem);
@@ -296,7 +302,7 @@ impl Deletion {
     /// Some of an item that was started may be gone, so if nothing was said
     /// about how it ended, it has failed.
     fn fail_current(&mut self) {
-        if let Some((index, _)) = self.current.take() {
+        if let Some(index) = self.current.take() {
             self.outcomes[index] = Some(Outcome::Failed(Failure {
                 reason: CRASHED.into(),
                 gone: Gone::Unknown,
@@ -338,7 +344,8 @@ impl DeletionReporter {
     }
 
     /// Reports that more of the current item is gone, in bytes. Add up many
-    /// small files into one report.
+    /// small files into one report. Once anything was reported, the sum counts
+    /// as what a deleted item took, instead of its size.
     pub fn removed(&self, size: u64) {
         self.send(Report::Removed(size));
     }

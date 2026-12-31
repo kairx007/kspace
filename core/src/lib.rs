@@ -34,7 +34,6 @@ mod reporter;
 pub mod sample;
 mod scan;
 mod tree;
-#[cfg_attr(not(test), expect(dead_code, reason = "nothing is deleted yet"))]
 mod unsaved;
 
 pub use check::check_caches;

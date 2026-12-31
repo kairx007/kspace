@@ -1,6 +1,7 @@
 //! Looking at an item again just before it is deleted. Nothing the scan or the
 //! request says is relied on, only compared with what is on the disk.
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::fd::OwnedFd;
@@ -9,16 +10,18 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{Access, AtFlags, Dir, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
 
-use super::{Refusal, Request, Warning, repos};
+use super::removal::name_aside;
+use super::{Allowed, Refusal, UnsavedWork, Warning};
 use crate::check::Environment;
 use crate::classify::{Time, modified};
 use crate::detector::Level;
 use crate::disk::{allocated, classify_alone, kind_of, walk_item};
+use crate::git::kept_apart;
 use crate::item::{Contents, Identity, ScannedItem};
 use crate::mac::Mac;
 use crate::protected::Protected;
@@ -33,16 +36,22 @@ const UNCHANGEABLE: u32 = 0x2 | 0x4 | 0x80 | 0x2_0000 | 0x4_0000 | 0x8_0000 | 0x
 /// From <sys/unistd.h>: asks `access` whether an entry may be deleted.
 const DELETE_OK: i32 = 1 << 12;
 
+/// The longest path macOS takes, with the zero at its end.
+const PATH_LIMIT: usize = 1024;
+
 /// What a recheck needs to know, apart from the Mac.
 pub(super) struct Context<'a> {
     pub(super) environment: &'a Environment,
     pub(super) is_cloud_only: fn(&Stat) -> bool,
+    pub(super) unlinked: &'a Unlinked,
 }
 
 /// An item that passed every check but those of the request, with everything
 /// that was seen inside. Whatever deletes it must not touch anything else.
 pub(super) struct Rechecked {
     scan: Scan,
+    /// When looking at the item began.
+    pub(super) looked: SystemTime,
     pub(super) level: Level,
     /// About Unsaved Work only.
     pub(super) warnings: Vec<Warning>,
@@ -107,6 +116,7 @@ impl Rechecked {
         context: &Context,
         cancelled: Arc<AtomicBool>,
     ) -> Result<Self, Refusal> {
+        let looked = SystemTime::now();
         let path = item.path();
         check_place(item, mac)?;
         if !item.finished() {
@@ -143,7 +153,7 @@ impl Rechecked {
             return Err(Refusal::HoldsDisk { path: path.into() });
         }
 
-        let doubts = Doubts::new(item);
+        let doubts = Doubts::new(item.scanned(), context.unlinked);
         doubts.add(&stat);
         let mut scan = if kind == EntryKind::Folder {
             let is_cloud_only = |stat: &Stat| {
@@ -173,12 +183,13 @@ impl Rechecked {
             return Err(Refusal::Changed);
         }
         doubts.check(scan.tree())?;
-        check_removable(around, scan.tree(), kind)?;
+        check_removable(around, scan.tree(), kind, &name)?;
         Ok(Self {
             // What the scan knew may be stricter, as it saw what is around.
             level: scan.level(EntryId::ROOT).max(item.level()),
-            warnings: repos::unsaved_work(path, scan.tree()),
+            warnings: unsaved_work(path, mac),
             scan,
+            looked,
             folder,
             folder_path,
             name,
@@ -187,23 +198,33 @@ impl Rechecked {
         })
     }
 
+    pub(super) fn identity(&self) -> Identity {
+        self.identity
+    }
+
     pub(super) fn tree(&self) -> &Tree {
         self.scan.tree()
     }
 
     /// Checks once more what can have changed while the rest was looked at:
-    /// disks, protection, evidence, and whether the item is still there. This
-    /// takes moments, so call it right before touching anything.
+    /// repos, disks, protection, evidence, and whether the item is still there.
+    /// Call this right before touching anything, and confirm the request again
+    /// with what it returns.
+    ///
+    /// Looking at repos can take a while and comes first, and the rest takes
+    /// moments. A repo that is created around the item meanwhile is missed. So
+    /// is work that is saved only in a repo's data outside the item, which the
+    /// deletion doesn't touch.
     pub(super) fn last_look(
         &self,
-        request: &Request,
+        item: &ScannedItem,
         mac: &Mac,
         context: &Context,
-    ) -> Result<(), Refusal> {
-        let item = request.item();
+    ) -> Result<Allowed, Refusal> {
+        let warnings = unsaved_work(item.path(), mac);
         check_place(item, mac)?;
         let scan = classify_alone(item.path(), self.kind, context.environment, mac);
-        if scan.level(EntryId::ROOT) > request.seen.level {
+        if scan.level(EntryId::ROOT) > self.level {
             return Err(Refusal::Changed);
         }
         if path_of(&self.folder).ok().as_ref() != Some(&self.folder_path) {
@@ -217,8 +238,22 @@ impl Rechecked {
         if now != self.identity {
             return Err(Refusal::Changed);
         }
-        Ok(())
+        Ok(Allowed {
+            level: self.level,
+            warnings,
+        })
     }
+}
+
+/// Warns about the Unsaved Work that deleting an item would lose.
+fn unsaved_work(path: &Path, mac: &Mac) -> Vec<Warning> {
+    let mut warnings = crate::unsaved::warnings(path, mac, mac.programs());
+    let apart = kept_apart(path, mac).into_iter();
+    warnings.extend(apart.map(|repo| Warning::UnsavedWork {
+        repo,
+        work: UnsavedWork::Unchecked,
+    }));
+    warnings
 }
 
 fn moved() -> Refusal {
@@ -330,7 +365,14 @@ fn check_inside(tree: &Tree, scan: &Scan, device: i32) -> Result<(), Refusal> {
 /// Checks that everything can be removed, so that a deletion doesn't stop
 /// half-way for a reason that could be known before. This covers what others
 /// own in a shared folder, and lists that deny deleting.
-fn check_removable(around: &Path, tree: &Tree, item: EntryKind) -> Result<(), Refusal> {
+fn check_removable(
+    around: &Path,
+    tree: &Tree,
+    item: EntryKind,
+    name: &OsStr,
+) -> Result<(), Refusal> {
+    // The item gets a longer name while it is removed.
+    let growth = name_aside(name).len().saturating_sub(name.len());
     let refuse = |path: &Path, errno| {
         let (path, said) = (path.display(), said(errno));
         Err(uncertain(format!("\"{path}\" can't be changed: {said}")))
@@ -343,15 +385,19 @@ fn check_removable(around: &Path, tree: &Tree, item: EntryKind) -> Result<(), Re
         }
     }
     for id in tree.ids() {
-        // This would ask about what a link leads to.
+        let path = tree.path(id);
+        if path.as_os_str().len() + growth >= PATH_LIMIT {
+            let path = path.display();
+            return Err(uncertain(format!("the path \"{path}\" is too long")));
+        }
         let kind = match id {
             EntryId::ROOT => item,
             id => tree.entry(id).kind,
         };
+        // This would ask about what a link leads to.
         if kind == EntryKind::SymbolicLink {
             continue;
         }
-        let path = tree.path(id);
         // Not every disk can tell, and then the removal does.
         let asked = rustix::fs::access(&path, Access::from_bits_retain(DELETE_OK));
         if let Err(errno @ (Errno::ACCESS | Errno::PERM)) = asked {
@@ -361,11 +407,71 @@ fn check_removable(around: &Path, tree: &Tree, item: EntryKind) -> Result<(), Re
     Ok(())
 }
 
+/// Which files lost a hard link to a deletion. That counts as a change of the
+/// file, which must not keep the next item with a link to it from being deleted.
+#[derive(Default)]
+pub(super) struct Unlinked(Mutex<HashMap<(i32, u64), LostLink>>);
+
+#[derive(Clone, Copy)]
+struct LostLink {
+    /// When the file last changed before any deletion touched it.
+    before: Time,
+    /// When the last deletion of a link was done.
+    after: Time,
+}
+
+impl Unlinked {
+    /// Records that one of the links of a file was just removed. `stat` is from
+    /// before anything was done to the file, renaming included.
+    pub(super) fn add(&self, stat: &Stat) {
+        if stat.st_nlink > 1 {
+            let before = self.last_change(stat);
+            let after = time(SystemTime::now());
+            let mut files = self.0.lock().expect("no panics while adding");
+            files.insert((stat.st_dev, stat.st_ino), LostLink { before, after });
+        }
+    }
+
+    /// When a file last changed, apart from links removed by deletions.
+    fn last_change(&self, stat: &Stat) -> Time {
+        let changed = stat.st_ctime.saturating_mul(1_000_000_000);
+        let changed = changed.saturating_add(stat.st_ctime_nsec);
+        let files = self.0.lock().expect("no panics while adding");
+        match files.get(&(stat.st_dev, stat.st_ino)) {
+            Some(lost) if changed <= lost.after => lost.before,
+            _ => changed,
+        }
+    }
+
+    /// Whether something changed since then, though only the time of the change
+    /// may tell. A program can set back the time of modifying a file, but not
+    /// the time of doing so. If both are the same, nothing was set back, and
+    /// comparing it with the scan tells of any change.
+    ///
+    /// New permissions and hard links look the same, so they count too, unless
+    /// a deletion removed the link.
+    pub(super) fn hides_change(&self, stat: &Stat, since: SystemTime) -> bool {
+        let changed = self.last_change(stat);
+        // Some disks only keep whole seconds, so it may have been later.
+        let latest = match changed % 1_000_000_000 {
+            0 => changed.saturating_add(999_999_999),
+            _ => changed,
+        };
+        latest > time(since) && changed != modified(stat)
+    }
+}
+
+fn time(time: SystemTime) -> Time {
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    Time::try_from(since.as_nanos()).unwrap_or(Time::MAX)
+}
+
 /// What the metadata of entries says against deleting them, beyond what a scan
 /// keeps.
-struct Doubts {
+struct Doubts<'a> {
     /// When the scan that found the item began.
-    scanned: Time,
+    scanned: SystemTime,
+    unlinked: &'a Unlinked,
     found: Mutex<Vec<(u64, Doubt)>>,
 }
 
@@ -375,29 +481,19 @@ enum Doubt {
     ChangedSince,
 }
 
-impl Doubts {
-    fn new(item: &ScannedItem) -> Self {
-        let since = item
-            .scanned()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
+impl<'a> Doubts<'a> {
+    fn new(scanned: SystemTime, unlinked: &'a Unlinked) -> Self {
         Self {
-            scanned: Time::try_from(since.as_nanos()).unwrap_or(Time::MAX),
+            scanned,
+            unlinked,
             found: Mutex::default(),
         }
     }
 
     fn add(&self, stat: &Stat) {
-        // A program can set back the time a folder was modified, but not the
-        // time of doing so. For files this can't be used: deleting one hard
-        // link counts as a change of the others, and folders have none.
-        let changed = stat.st_ctime.saturating_mul(1_000_000_000);
-        let changed = changed.saturating_add(stat.st_ctime_nsec);
-        let set_back =
-            kind(stat) == EntryKind::Folder && changed > self.scanned && changed > modified(stat);
         let doubt = if stat.st_flags & UNCHANGEABLE != 0 {
             Doubt::Unchangeable
-        } else if set_back {
+        } else if self.unlinked.hides_change(stat, self.scanned) {
             Doubt::ChangedSince
         } else {
             return;

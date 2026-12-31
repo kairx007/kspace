@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use super::super::removal::name_aside;
 use super::*;
 use crate::NewEntry;
 use crate::deletion::{Gone, UnsavedWork, Warning};
@@ -108,6 +109,7 @@ impl Setup {
             mac: Box::new(mac),
             environment: self.environment(),
             is_cloud_only: self.is_cloud_only,
+            unlinked: Unlinked::default(),
             at: Box::new(at),
         }))
     }
@@ -180,6 +182,25 @@ fn assert_failed(outcome: &Outcome, expected: &str, gone: Gone) {
     };
     assert!(failure.reason.contains(expected), "{failure:?}");
     assert_eq!(failure.gone, gone);
+}
+
+/// Where something is now, as an item that is being deleted has
+/// another name. Only a program that knows this can still interfere.
+fn current(path: &Path) -> PathBuf {
+    let mut real = PathBuf::new();
+    for name in path {
+        let next = real.join(name);
+        if next.symlink_metadata().is_err() && real.is_dir() {
+            let aside = format!("{}.kspace-deleting-", name.display());
+            let mut entries = real.read_dir().unwrap().map(|entry| entry.unwrap());
+            let is_it = |name: &OsStr| name.to_string_lossy().starts_with(&aside);
+            let entry = entries.find(|entry| is_it(&entry.file_name()));
+            real = entry.map_or(next, |entry| entry.path());
+        } else {
+            real = next;
+        }
+    }
+    real
 }
 
 fn chflags(flag: &str, path: &Path) {
@@ -331,14 +352,73 @@ fn setting_back_the_time_of_a_folder_does_not_hide_a_change() {
     assert_refused(&setup.engine(), &item, &Refusal::Changed);
 }
 
+/// Something else that removes a link looks like a hidden change of the file.
 #[test]
-fn deleting_another_hard_link_does_not_prevent_a_deletion() {
+fn a_hard_link_removed_by_something_else_takes_a_new_scan() {
     let setup = Setup::new();
     fs::hard_link(setup.path("letter"), setup.path("notes/letter")).unwrap();
     let item = setup.item("notes");
     fs::remove_file(setup.path("letter")).unwrap();
 
+    assert_refused(&setup.engine(), &item, &Refusal::Changed);
+    let item = setup.item("notes");
     assert_eq!(delete_one(&setup.engine(), &item), Outcome::Deleted);
+}
+
+/// The way pnpm and others share files between projects.
+#[test]
+fn items_that_share_hard_links_are_deleted_one_after_another() {
+    let setup = Setup::new();
+    let shared = "node_modules/pad/shared";
+    fs::write(setup.path("shop").join(shared), vec![1; 100_000]).unwrap();
+    for other in ["site/node_modules/pad/shared", "site/node_modules/again"] {
+        fs::hard_link(setup.path("shop").join(shared), setup.path(other)).unwrap();
+    }
+    let scan = setup.pretend.scan(&format!("{HOME}/projects"));
+    let safe = |path| Request::new(item_of(&scan, path), Method::Permanent, allowed(Safe));
+
+    let requests = vec![safe("shop/node_modules"), safe("site/node_modules")];
+    let engine = setup.engine();
+    assert_eq!(
+        delete(&engine, requests),
+        [Outcome::Deleted, Outcome::Deleted]
+    );
+}
+
+/// Whether the first item is the file itself or a folder with a link to it.
+/// The first deletion must not explain a change that came before it.
+#[test]
+fn deleting_a_hard_link_hides_only_what_the_deletion_did() {
+    for first in ["letter", "folder"] {
+        for rewritten in [false, true] {
+            let setup = Setup::new();
+            let path = setup.path("notes/letter");
+            fs::write(setup.path("letter"), "old work").unwrap();
+            fs::hard_link(setup.path("letter"), &path).unwrap();
+            fs::create_dir(setup.path("folder")).unwrap();
+            fs::hard_link(&path, setup.path("folder/letter")).unwrap();
+            let notes = setup.item("notes");
+            if rewritten {
+                let modified = fs::metadata(&path).unwrap().modified().unwrap();
+                fs::write(&path, "new work").unwrap();
+                let file = File::options().write(true).open(&path).unwrap();
+                file.set_modified(modified).unwrap();
+            }
+            let engine = setup.engine();
+            // The user saw the first one as it is now, but not the notes.
+            assert_eq!(delete_one(&engine, &setup.item(first)), Outcome::Deleted);
+
+            let outcome = delete_one(&engine, &notes);
+
+            let expected = if rewritten {
+                Outcome::Refused(Refusal::Changed)
+            } else {
+                Outcome::Deleted
+            };
+            assert_eq!(outcome, expected, "{first}");
+            assert_eq!(path.exists(), rewritten);
+        }
+    }
 }
 
 #[test]
@@ -596,7 +676,8 @@ fn a_disk_attached_after_the_recheck_is_noticed() {
 /// A small disk image, which really is another disk. Detached at the end.
 struct Image {
     file: PathBuf,
-    attached: Mutex<Option<PathBuf>>,
+    /// The device, as the folder can get another name.
+    attached: Mutex<Option<String>>,
     _temp: tempfile::TempDir,
 }
 
@@ -628,19 +709,27 @@ impl Image {
     fn attach(&self, folder: &Path) {
         let options = ["attach", "-quiet", "-nobrowse", "-mountpoint"].map(OsStr::new);
         hdiutil(&[&options[..], &[folder.as_os_str(), self.file.as_os_str()]].concat());
-        *self.attached.lock().unwrap() = Some(folder.into());
+        let disk = rustix::fs::statfs(folder).unwrap();
+        let device = disk.f_mntfromname.iter().take_while(|&&byte| byte != 0);
+        let device = device.map(|&byte| byte.cast_unsigned()).collect();
+        *self.attached.lock().unwrap() = Some(String::from_utf8(device).unwrap());
         fs::write(folder.join("on the disk"), "").unwrap();
     }
 }
 
 impl Drop for Image {
     fn drop(&mut self) {
-        if let Some(folder) = self.attached.lock().unwrap().take() {
-            let mut detach = Command::new("/usr/bin/hdiutil");
-            let _ = detach
-                .args(["detach", "-quiet", "-force"])
-                .arg(folder)
-                .status();
+        if let Some(device) = self.attached.lock().unwrap().take() {
+            // If a folder around it got another name, only the kernel knows at
+            // first where it is, and `hdiutil` can't unmount it.
+            let run = |program: &str, arguments: &[&str]| {
+                Command::new(program).args(arguments).output().unwrap()
+            };
+            run("/sbin/umount", &["-f", &device]);
+            let output = run("/usr/bin/hdiutil", &["detach", "-force", &device]);
+            if !output.status.success() {
+                eprintln!("{device} is still attached: {output:?}");
+            }
         }
     }
 }
@@ -671,7 +760,7 @@ fn a_real_disk_is_never_entered() {
     let (attaching, folder) = (Arc::clone(&image), inner.clone());
     let engine = setup.engine_at(move |moment, path| {
         if moment == Moment::Opening && path == folder {
-            attaching.attach(&folder);
+            attaching.attach(&current(&folder));
         }
     });
     let outcome = delete_one(&engine, &setup.item("notes"));
@@ -681,6 +770,12 @@ fn a_real_disk_is_never_entered() {
         Gone::Part { size: 0 },
     );
     assert!(inner.join("on the disk").exists());
+    // Whoever has the image last detaches it, and only this thread is waited
+    // for at the end.
+    drop(engine);
+    while Arc::strong_count(&image) > 1 {
+        std::thread::yield_now();
+    }
 }
 
 #[test]
@@ -794,7 +889,19 @@ fn a_repo_in_at_or_around_an_item_is_never_passed_over() {
         let item = setup.item(item);
 
         let found = check(&setup.engine(), &item).unwrap();
-        assert_eq!(found.warnings, unchecked(&[repo]), "{git}");
+        // Nothing else about it may be known, but it is the only one.
+        assert!(
+            found
+                .warnings
+                .contains(&unchecked(std::slice::from_ref(&repo))[0]),
+            "{git}"
+        );
+        let of_it = |warning: &Warning| matches!(warning, Warning::UnsavedWork { repo: found, .. } if *found == repo);
+        assert!(
+            found.warnings.iter().all(of_it),
+            "{git}: {:?}",
+            found.warnings
+        );
         // Not without having seen it, and even a safe item takes its name.
         let unseen = Outcome::Refused(Refusal::UnseenWork);
         assert_eq!(delete_one(&setup.engine(), &item), unseen);
@@ -868,7 +975,7 @@ fn a_bulk_deletion_goes_on_past_what_is_refused_or_fails() {
     let file = setup.path("blog/node_modules/pad/a.js");
     let engine = setup.engine_at(move |moment, path| {
         if moment == Moment::Opening && path == file.parent().unwrap() {
-            fs::write(&file, "more").unwrap();
+            fs::write(current(&file), "more").unwrap();
         }
     });
 
@@ -960,8 +1067,9 @@ fn swap(
     let once = AtomicBool::new(true);
     let engine = setup.engine_at(move |now, path| {
         if now == moment && path == at && once.swap(false, Ordering::Relaxed) {
-            fs::rename(&swapped, &kept).unwrap();
-            replace(&swapped, &precious);
+            let place = current(&swapped);
+            fs::rename(&place, &kept).unwrap();
+            replace(&place, &precious);
         }
     });
     let outcome = delete_one(&engine, &setup.item("notes"));
@@ -1145,7 +1253,7 @@ fn what_appears_or_changes_during_the_deletion_stops_it() {
         let (at, notes) = (setup.path(at), setup.path("notes"));
         let engine = setup.engine_at(move |now, path| {
             if now == moment && path == at {
-                change(&notes);
+                change(&current(&notes));
             }
         });
         let outcome = delete_one(&engine, &setup.item("notes"));
@@ -1167,8 +1275,9 @@ fn a_failure_says_how_much_is_gone() {
     let expected = size("notes/one") + size("notes/two");
     let locked = setup.path("notes/inner");
     let engine = setup.engine_at(move |moment, path| {
-        if moment == Moment::Opening && path == locked {
-            mode(&locked, 0o500);
+        // Seen before the checks, it would count as a change.
+        if moment == Moment::Removing && path == locked.join("three") {
+            mode(&current(&locked), 0o500);
         }
     });
 
@@ -1263,7 +1372,8 @@ fn deleting_a_deep_folder() {
     let setup = Setup::new();
     let deep = setup.path("deep");
     // As deep as a path can get.
-    let depth = (1000 - deep.as_os_str().len()) / 2;
+    let growth = name_aside(OsStr::new("deep")).len() - "deep".len();
+    let depth = (1000 - growth - deep.as_os_str().len()) / 2;
     assert!(depth > 300);
     nest(&deep, depth);
 
@@ -1418,6 +1528,7 @@ fn a_real_firmlink_leads_to_the_same_item() {
     let context = Context {
         environment: &environment,
         is_cloud_only: cloud::is_cloud_only,
+        unlinked: &Unlinked::default(),
     };
     let recheck = |item: &ScannedItem| {
         cloud::forbid_downloads().unwrap();
@@ -1472,6 +1583,7 @@ fn a_new_file_is_noticed_even_if_the_time_of_its_folder_was_set_back() {
     let inner = setup.path("notes/inner");
     let engine = setup.engine_at(move |moment, path| {
         if moment == Moment::Opening && path == inner {
+            let inner = current(&inner);
             let modified = fs::metadata(&inner).unwrap().modified().unwrap();
             fs::write(inner.join("new"), "").unwrap();
             File::open(&inner).unwrap().set_modified(modified).unwrap();
@@ -1518,7 +1630,7 @@ fn a_file_is_only_gone_with_its_last_link() {
         let inner = setup.path("notes/inner");
         let engine = setup.engine_at(move |moment, path| {
             if moment == Moment::Opening && path == inner {
-                fs::write(inner.join("new"), "").unwrap();
+                fs::write(current(&inner).join("new"), "").unwrap();
             }
         });
         let outcome = delete_one(&engine, &setup.item("notes"));
@@ -1561,7 +1673,7 @@ fn a_file_that_goes_to_the_cloud_during_the_deletion_stays() {
     let inner = setup.path("notes/inner");
     let engine = setup.engine_at(move |moment, path| {
         if moment == Moment::Opening && path == inner {
-            chflags("nodump", &inner.join("three"));
+            chflags("nodump", &current(&inner).join("three"));
         }
     });
 
@@ -1570,3 +1682,210 @@ fn a_file_that_goes_to_the_cloud_during_the_deletion_stays() {
     assert_failed(&outcome, "only in the cloud now", Gone::Part { size: 0 });
     assert!(setup.exists("notes/inner/three"));
 }
+
+#[test]
+fn a_swap_right_before_the_item_is_renamed_is_undone() {
+    let folder = |place: &Path, _: &Path| {
+        fs::create_dir(place).unwrap();
+        fs::write(place.join("one"), "mine").unwrap();
+    };
+    let (setup, outcome) = swap((Moment::Renaming, "notes"), "notes", folder);
+    assert_failed(&outcome, "was changed, moved or replaced", Gone::Nothing);
+    assert_eq!(fs::read(setup.path("notes/one")).unwrap(), b"mine");
+    assert!(kept(&setup, "one"));
+
+    let (setup, outcome) = swap((Moment::Renaming, "notes"), "notes", link);
+    assert_failed(&outcome, "was changed, moved or replaced", Gone::Nothing);
+    assert!(setup.path("notes").is_symlink() && kept(&setup, "one"));
+}
+
+#[test]
+fn something_new_with_the_name_of_the_item_stays() {
+    // The deletion goes on, as it is about the item only.
+    let setup = Setup::new();
+    let notes = setup.path("notes");
+    let engine = setup.engine_at(move |moment, _| {
+        if moment == Moment::Renamed {
+            fs::create_dir(&notes).unwrap();
+            fs::write(notes.join("one"), "mine").unwrap();
+        }
+    });
+    assert_eq!(delete_one(&engine, &setup.item("notes")), Outcome::Deleted);
+    assert_eq!(fs::read(setup.path("notes/one")).unwrap(), b"mine");
+    assert_eq!(fs::read_dir(setup.path("notes")).unwrap().count(), 1);
+
+    // If it can't go on, the item isn't moved back over the new one, and the
+    // user is told where it is.
+    let setup = Setup::new();
+    let notes = setup.path("notes");
+    let engine = setup.engine_at(move |moment, _| {
+        if moment == Moment::Renamed {
+            fs::write(current(&notes).join("inner/new"), "").unwrap();
+            fs::write(&notes, "mine").unwrap();
+        }
+    });
+    let outcome = delete_one(&engine, &setup.item("notes"));
+    assert_failed(&outcome, "What is left of it is now", Gone::Nothing);
+    assert_eq!(fs::read(setup.path("notes")).unwrap(), b"mine");
+    fs::remove_file(setup.path("notes")).unwrap();
+    let left = current(&setup.path("notes"));
+    assert_failed(&outcome, left.to_str().unwrap(), Gone::Nothing);
+    assert!(left.join("inner/three").exists() && left.join("inner/new").exists());
+}
+
+#[test]
+fn a_stranger_that_cannot_be_moved_back_is_not_called_the_item() {
+    let setup = Setup::new();
+    let (notes, kept) = (setup.path("notes"), setup.path("kept"));
+    let engine = setup.engine_at(move |moment, _| match moment {
+        Moment::Renaming => {
+            fs::rename(&notes, &kept).unwrap();
+            fs::write(&notes, "a stranger").unwrap();
+        }
+        Moment::Renamed => fs::write(&notes, "another").unwrap(),
+        _ => {}
+    });
+    let outcome = delete_one(&engine, &setup.item("notes"));
+    assert_failed(
+        &outcome,
+        "Something that took its place is now",
+        Gone::Nothing,
+    );
+    assert_eq!(fs::read(setup.path("notes")).unwrap(), b"another");
+    assert!(setup.exists("kept/inner/three"));
+}
+
+#[test]
+fn a_name_for_the_removal_fits_and_tells_where_it_is_from() {
+    for name in ["draft", &"n".repeat(255), &"\u{e9}".repeat(127)] {
+        let setup = Setup::new();
+        fs::write(setup.path(name), "").unwrap();
+        let aside = name_aside(OsStr::new(name)).into_string().unwrap();
+        assert!(aside.len() <= 255 && aside.contains(".kspace-deleting-"));
+        assert!(aside.starts_with(&name[..4]));
+        assert_ne!(aside, name_aside(OsStr::new(name)).into_string().unwrap());
+        let outcome = delete_one(&setup.engine(), &setup.item(name));
+        assert_eq!(outcome, Outcome::Deleted);
+    }
+}
+
+#[test]
+fn a_path_that_the_new_name_makes_too_long_is_refused_at_once() {
+    let setup = Setup::new();
+    let deep = setup.path("deep");
+    nest(&deep, (1018 - deep.as_os_str().len()) / 2);
+    let item = setup.item("deep");
+    assert_uncertain(&setup.engine(), &item, "is too long");
+    assert!(setup.exists("deep"));
+}
+
+/// Real repos on the pretend Mac, checked by the real git.
+impl Setup {
+    /// Git with only the settings of the pretend user.
+    fn git(&self, folder: &str, arguments: &[&str]) {
+        let output = Command::new("/usr/bin/git")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", self.pretend.root.join(HOME))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=Sam", "-c", "user.email=sam@example.com"])
+            .args(["-c", "init.defaultBranch=main"])
+            .args(arguments)
+            .current_dir(self.path(folder))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+    }
+
+    /// Makes a project a repo in which everything is saved and pushed.
+    fn clean_repo(&self, folder: &str) {
+        fs::write(self.path(folder).join(".gitignore"), "node_modules\n").unwrap();
+        let remote = self.pretend.root.join("remotes").join(folder);
+        fs::create_dir_all(&remote).unwrap();
+        let remote = remote.to_str().unwrap();
+        self.git(folder, &["init", "-q", "--bare", remote]);
+        self.git(folder, &["init", "-q"]);
+        self.git(folder, &["remote", "add", "origin", remote]);
+        self.commit(folder);
+        self.git(folder, &["push", "-q", "-u", "origin", "main"]);
+    }
+
+    fn commit(&self, folder: &str) {
+        self.git(folder, &["add", "-A"]);
+        self.git(folder, &["commit", "-q", "--allow-empty", "-m", "Work"]);
+    }
+
+    /// An engine that can start the real programs.
+    fn real_engine(&self, at: impl Fn(Moment, &Path) + Send + Sync + 'static) -> Engine {
+        let mac = self.pretend.mac.clone();
+        let mac = mac.with_programs(crate::programs::RealPrograms {
+            limit: Duration::from_secs(60),
+        });
+        self.engine_on(move || Ok(mac.clone()), at)
+    }
+}
+
+#[test]
+fn safe_items_in_clean_repos_are_deleted_together() {
+    let setup = Setup::new();
+    let paths = ["shop/node_modules", "site/node_modules"];
+    setup.clean_repo("shop");
+    setup.clean_repo("site");
+    let engine = setup.real_engine(|_, _| {});
+    let requests = paths.map(|path| {
+        let item = setup.item(path);
+        let seen = check(&engine, &item).unwrap();
+        assert_eq!((seen.level, seen.needs_name()), (Safe, false), "{seen:?}");
+        Request::new(item, Method::Permanent, seen)
+    });
+
+    assert_eq!(
+        delete(&engine, requests.into()),
+        [Outcome::Deleted, Outcome::Deleted]
+    );
+    assert!(!paths.iter().any(|path| setup.exists(path)));
+    assert!(setup.exists("shop/package.json") && setup.exists("site/.git/HEAD"));
+}
+
+#[test]
+fn work_that_the_user_was_not_shown_is_a_refusal() {
+    let unpushed = |setup: &Setup, commits| Warning::UnsavedWork {
+        repo: setup.path("shop"),
+        work: UnsavedWork::Unpushed {
+            branch: Some("main".into()),
+            commits,
+        },
+    };
+    let setup = Arc::new(Setup::new());
+    setup.clean_repo("shop");
+    setup.commit("shop");
+    let engine = setup.real_engine(|_, _| {});
+    let item = setup.item("shop");
+    let seen = check(&engine, &item).unwrap();
+    assert!(seen.warnings.contains(&unpushed(&setup, 1)), "{seen:?}");
+
+    // One more commit, which only a count tells, before the recheck.
+    setup.commit("shop");
+    let item = setup.item("shop");
+    let request = Request::new(item, Method::Permanent, seen).typed("shop");
+    let outcome = delete(&engine, vec![request]);
+    assert_eq!(outcome, [Outcome::Refused(Refusal::UnseenWork)]);
+
+    // And a repo that can't be checked any more after the recheck.
+    let item = setup.item("shop/package.json");
+    let seen = check(&engine, &item).unwrap();
+    let editing = Arc::clone(&setup);
+    let engine = setup.real_engine(move |moment, _| {
+        if moment == Moment::Rechecked {
+            fs::write(editing.path("shop/.git/HEAD"), "?").unwrap();
+        }
+    });
+    let request = Request::new(item, Method::Permanent, seen).typed("package.json");
+    let outcome = delete(&engine, vec![request]);
+    assert_eq!(outcome, [Outcome::Refused(Refusal::UnseenWork)]);
+    assert!(setup.exists("shop/package.json"));
+}
+
+/// Attempts to break the engine.
+#[path = "attacks.rs"]
+mod attacks;
