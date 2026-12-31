@@ -1258,6 +1258,10 @@ fn nothing_a_repo_says_starts_a_program_or_changes_it() {
     );
 
     // The traps do work, for anyone who runs git in there.
+    // `status` runs a filter only to compare a file of the same length as the
+    // one in the index. Otherwise it takes one that was written in the same
+    // second as the index, which happens only by chance.
+    folder.write("repo/kept", "KEPT\n");
     folder.try_git("repo", &["status"]);
     folder.try_git("repo", &["add", "docs"]);
     let without_filters = ["-c", "filter.trap.clean=cat", "-c", "filter.long.process="];
