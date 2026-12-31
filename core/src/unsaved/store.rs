@@ -382,7 +382,7 @@ impl<'a> Store<'a> {
                 let is_linked = is_file(&path.join(".git"));
                 goes_too(&path) || !(is_repo || is_linked)
             }
-            Some(Resolved::OnShare(_)) => false,
+            Some(Resolved::OnShare { .. }) => false,
             Some(Resolved::Hidden(_)) | None => true,
         }
     }

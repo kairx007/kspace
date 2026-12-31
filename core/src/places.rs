@@ -82,8 +82,13 @@ impl Places {
 pub(crate) enum Resolved {
     /// The full path of something that exists, without links.
     Local(PathBuf),
-    /// Where the network share is attached that holds it, if it exists.
-    OnShare(PathBuf),
+    /// It leads to a network share, so it isn't known whether it exists.
+    OnShare {
+        /// Where the share is attached.
+        share: PathBuf,
+        /// The full path, as far as it can be told without asking the server.
+        path: PathBuf,
+    },
     /// The folder on the way there that keeps from telling whether it exists.
     Hidden(PathBuf),
 }
@@ -104,7 +109,15 @@ pub(crate) fn resolve(path: &Path, mac: &Mac) -> Option<Resolved> {
         // The root replaces everything before it.
         real.push(&name);
         if let Some(share) = mac.share(&real) {
-            return Some(Resolved::OnShare(share.into()));
+            let share = share.into();
+            for name in rest.into_iter().rev() {
+                if name == ".." {
+                    real.pop();
+                } else {
+                    real.push(name);
+                }
+            }
+            return Some(Resolved::OnShare { share, path: real });
         }
         let metadata = match real.symlink_metadata() {
             Ok(metadata) => metadata,

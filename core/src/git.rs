@@ -4,6 +4,8 @@
 //! change the repo, reach a server, or start a program that the repo's
 //! settings name, as running git could. Whatever isn't understood counts as
 //! tracked, so the worst a surprise can do is make an item careful.
+//!
+//! It also finds the repos that keep their data apart from the files.
 
 pub(crate) mod index;
 
@@ -17,6 +19,7 @@ use rustix::fs::OFlags;
 
 use crate::mac::Mac;
 use crate::memo::Memo;
+use crate::places::{Resolved, resolve};
 use index::Index;
 
 /// The largest index that is read. Repos with a million files stay below it.
@@ -24,6 +27,9 @@ pub(crate) const INDEX_LIMIT: u64 = 256 << 20;
 
 /// The longest `.git` file, which only holds a path.
 pub(crate) const LINK_LIMIT: u64 = 64 << 10;
+
+/// The longest settings of a repo that are read.
+const CONFIG_LIMIT: u64 = 1 << 20;
 
 /// The repos met during a scan. Each index is read once, when first needed.
 pub(crate) struct Repos<'a> {
@@ -118,6 +124,88 @@ pub(crate) fn linked_path(folder: &Path, content: &[u8]) -> Option<PathBuf> {
     let path = content.strip_prefix(b"gitdir: ")?;
     let path = path.strip_suffix(b"\n").unwrap_or(path);
     Some(folder.join(std::ffi::OsStr::from_bytes(path)))
+}
+
+/// The repos directly in the home folder that keep the files at `item` apart
+/// from what git knows about them, as many do for their settings: a bare repo
+/// whose working folder is the home folder. Nothing at the item tells of one.
+///
+/// This finds only those that say so in their own settings or already track
+/// something, which are then taken to work on the home folder. Bare repos
+/// anywhere else, links to one, and other settings files aren't looked at.
+/// Repos that are the item, or in or around it, are left out.
+pub(crate) fn kept_apart(item: &Path, mac: &Mac) -> Vec<PathBuf> {
+    let Some(home) = mac.home() else {
+        return Vec::new();
+    };
+    let entries = mac.is_local(home).then(|| home.read_dir().ok()).flatten();
+    let Some(entries) = entries else {
+        // There may be one. A server isn't asked, as it may never answer.
+        return vec![home.into()];
+    };
+    let stores = entries.flatten().map(|entry| entry.path());
+    let apart = stores.filter(|store| {
+        let has = |name: &str| store.join(name).symlink_metadata().is_ok();
+        let is_folder = store.symlink_metadata().is_ok_and(|store| store.is_dir());
+        is_folder
+            // Even a damaged one, as when looking for Unsaved Work.
+            && has("objects")
+            && (has("HEAD") || has("refs/heads"))
+            && !store.starts_with(item)
+            && !item.starts_with(store)
+            && may_work_on(store, home, item, mac)
+    });
+    let mut apart: Vec<_> = apart.collect();
+    apart.sort_unstable();
+    apart
+}
+
+/// Whether a bare repo may have work at `item`.
+fn may_work_on(store: &Path, home: &Path, item: &Path, mac: &Mac) -> bool {
+    let config = match read_file(&store.join("config"), CONFIG_LIMIT) {
+        Ok(config) => String::from_utf8_lossy(&config).into_owned(),
+        Err(error) if is_missing(&error) => String::new(),
+        Err(_) => return true,
+    };
+    // Git goes by the last one in the right section. Any of them counts here,
+    // and so does any that takes more than this to understand.
+    let working = config.lines().filter_map(|line| {
+        let (name, value) = line.split_once('=')?;
+        let name = name.trim().to_ascii_lowercase();
+        let is_it = name.ends_with("worktree") && !name.starts_with(['#', ';']);
+        is_it.then(|| value.trim())
+    });
+    let working: Vec<_> = working.collect();
+    let index = match read_file(&store.join("index"), INDEX_LIMIT) {
+        Ok(bytes) => Index::parse(&bytes),
+        // Nothing was ever added.
+        Err(error) if is_missing(&error) && working.is_empty() => return false,
+        Err(_) => None,
+    };
+    let covers = |working: &Path| {
+        let Some(Resolved::Local(working)) = resolve(working, mac) else {
+            return true;
+        };
+        let mut ways = mac.paths(item);
+        // The item can also hold all of its files.
+        ways.any(|way| match way.strip_prefix(&working) {
+            Ok(inside) => {
+                let inside = inside.as_os_str().as_bytes();
+                index.as_ref().is_none_or(|index| index.may_hold(inside))
+            }
+            Err(_) => working.starts_with(way),
+        })
+    };
+    if working.is_empty() {
+        return covers(home);
+    }
+    working.into_iter().any(|path| {
+        let plain = path
+            .strip_prefix('"')
+            .and_then(|path| path.strip_suffix('"'));
+        let path = plain.unwrap_or(path);
+        path.contains(['"', '\\', '#', ';']) || covers(&store.join(path))
+    })
 }
 
 /// Whether a repo is as `git init` leaves it, without a single branch or tag.

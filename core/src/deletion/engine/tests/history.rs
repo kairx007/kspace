@@ -99,7 +99,7 @@ fn every_item_is_recorded_whatever_comes_of_it() {
     let stopped = Mutex::new(stopped);
     let engine = setup.engine_at(move |moment, path| {
         if moment == Moment::Opening && path == inner {
-            fs::write(inner.join("new"), "").unwrap();
+            fs::write(current(&inner).join("new"), "").unwrap();
             reached.send(()).unwrap();
             stopped.lock().unwrap().recv().unwrap();
         }
@@ -507,6 +507,30 @@ fn a_crash_leaves_the_record_of_the_start() {
 
     assert!(deletion.history_problem().is_some());
     assert_eq!(results(&setup), [("letter".into(), "started".into())]);
+}
+
+#[test]
+fn an_item_left_under_another_name_is_recorded_with_it() {
+    let setup = Setup::new();
+    let letter = setup.path("letter");
+    let engine = setup.engine_at(move |moment, _| {
+        if moment == Moment::Renamed {
+            fs::write(current(&letter), "changed").unwrap();
+            fs::write(&letter, "new").unwrap();
+        }
+    });
+    delete_one(&engine, &setup.item("letter"));
+
+    fs::remove_file(setup.path("letter")).unwrap();
+    let left = current(&setup.path("letter"));
+    assert_eq!(fs::read(&left).unwrap(), b"changed");
+    let records = records(&setup);
+    let ended = records.last().unwrap();
+    assert_eq!(
+        (text(ended, "result"), text(ended, "gone")),
+        ("failed", "nothing")
+    );
+    assert!(text(ended, "reason").contains(left.to_str().unwrap()));
 }
 
 #[test]

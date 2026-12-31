@@ -11,7 +11,7 @@ use rustix::fs::Stat;
 
 use super::history::History;
 use super::in_use::OpenFiles;
-use super::recheck::{Context, Rechecked, uncertain};
+use super::recheck::{Context, Rechecked, Unlinked, uncertain};
 use super::removal::{AtMoment, Moment, Removal};
 use super::{
     Allowed, Checked, Checking, Deleter, Deletion, DeletionReporter, Method, Outcome, Refusal,
@@ -33,6 +33,9 @@ struct Parts {
     environment: Environment,
     /// A parameter for the same reason as in a scan.
     is_cloud_only: fn(&Stat) -> bool,
+    /// Kept for as long as the engine, as items of one scan can be deleted one
+    /// after another.
+    unlinked: Unlinked,
     /// Does nothing, except in tests.
     at: Box<AtMoment>,
 }
@@ -47,6 +50,7 @@ impl Engine {
             mac: Box::new(mac),
             environment,
             is_cloud_only: cloud::is_cloud_only,
+            unlinked: Unlinked::default(),
             at: Box::new(|_, _| {}),
         }))
     }
@@ -102,6 +106,7 @@ impl Parts {
         Context {
             environment: &self.environment,
             is_cloud_only: self.is_cloud_only,
+            unlinked: &self.unlinked,
         }
     }
 
@@ -140,7 +145,8 @@ impl Parts {
         };
         request.confirm(&allowed, alone)?;
         (self.at)(Moment::Rechecked, request.item().path());
-        found.last_look(request, &self.mac()?, &self.context())?;
+        let allowed = found.last_look(request.item(), &self.mac()?, &self.context())?;
+        request.confirm(&allowed, alone)?;
         Ok(found)
     }
 
@@ -153,7 +159,7 @@ impl Parts {
             Method::Trash => Outcome::Refused(Refusal::TrashUnavailable),
             Method::Permanent => {
                 let report = |size| reporter.removed(size);
-                Removal::new(&item, &*self.at, self.is_cloud_only, &report).run()
+                Removal::new(&item, &*self.at, &self.context(), &report).run()
             }
         }
     }

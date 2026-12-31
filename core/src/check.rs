@@ -101,10 +101,12 @@ impl Locations {
         let mut add = |path: &Path, tool: Tool, usual: bool| match resolve(path, mac) {
             None => {}
             // Kept to show that something may be missing.
-            Some(Resolved::OnShare(path) | Resolved::Hidden(path)) => list.push(Location {
-                path,
-                trusted: true,
-            }),
+            Some(Resolved::OnShare { share: path, .. } | Resolved::Hidden(path)) => {
+                list.push(Location {
+                    path,
+                    trusted: true,
+                })
+            }
             // It can't be a cache, whatever a variable says.
             Some(Resolved::Local(real)) if is_protected(&real) => {}
             Some(Resolved::Local(real)) => {

@@ -16,7 +16,6 @@ mod history;
 mod in_use;
 mod recheck;
 mod removal;
-mod repos;
 
 use std::fmt;
 use std::path::PathBuf;
