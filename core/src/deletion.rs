@@ -17,6 +17,8 @@ mod in_use;
 mod recheck;
 mod removal;
 mod repos;
+mod space;
+mod trashing;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -370,7 +372,12 @@ pub struct Space {
     /// that should have freed.
     pub deleted: u64,
     /// The measured increase in free disk space, in bytes. `None` until the
-    /// deletion has finished, and if it couldn't be measured.
+    /// deletion has finished, and if it couldn't be measured or free space
+    /// didn't grow but shrank.
+    ///
+    /// It is measured right before and after each permanent deletion, so it is
+    /// zero if there was none. What other programs write or delete in those
+    /// moments is part of it, and what macOS frees later isn't.
     pub freed: Option<u64>,
 }
 

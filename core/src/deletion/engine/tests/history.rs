@@ -518,5 +518,6 @@ fn the_history_itself_is_never_deleted() {
     let whole = Refusal::Protected(Protection::WithContents);
     assert_refused(&setup.engine(), &claimed_as_is(&file), &whole);
     assert_refused(&setup.engine(), &claimed_as_is(folder), &whole);
-    assert_eq!(results(&setup).len(), 6);
+    // Two lines for the letter, and for each way of deleting either.
+    assert_eq!(results(&setup).len(), 10);
 }

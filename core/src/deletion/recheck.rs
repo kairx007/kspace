@@ -191,6 +191,11 @@ impl Rechecked {
         self.scan.tree()
     }
 
+    /// Whether this is the item, changed or not.
+    pub(super) fn is(&self, stat: &Stat) -> bool {
+        Identity::of(stat).is_same_entry(self.identity)
+    }
+
     /// Checks once more what can have changed while the rest was looked at:
     /// disks, protection, evidence, and whether the item is still there. This
     /// takes moments, so call it right before touching anything.

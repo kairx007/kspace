@@ -10,6 +10,8 @@ publish.workspace = true
 
 [dependencies]
 libc.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true
 plist.workspace = true
 rustix.workspace = true
 

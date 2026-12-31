@@ -36,6 +36,10 @@ pub(super) enum Moment {
     Opening,
     /// The entry at the path was checked for the last time.
     Removing,
+    /// The item at the path is about to be moved to the Trash.
+    Trashing,
+    /// Something was moved to the Trash from the path, and is checked next.
+    Trashed,
 }
 
 pub(super) type AtMoment = dyn Fn(Moment, &Path) + Send + Sync;

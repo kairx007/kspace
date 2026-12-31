@@ -1,5 +1,5 @@
-//! The one place that starts outside programs and reaches the Trash, so that
-//! tests can replace it.
+//! The one place that starts outside programs and moves items to the Trash, so
+//! that tests can replace it.
 
 use std::fmt::Debug;
 use std::io::{self, Read};
@@ -9,8 +9,15 @@ use std::sync::mpsc::channel;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use objc2::rc::autoreleasepool;
+use objc2_foundation::{NSCocoaErrorDomain, NSError, NSFileManager, NSURL};
+
 /// The most that a program may print, in bytes. More would fill the memory.
 const PRINT_LIMIT: u64 = 256 << 20;
+
+/// From <Foundation/FoundationErrors.h>: `NSFeatureUnsupportedError`, which is
+/// what macOS says of a disk without a Trash.
+const NO_TRASH: isize = 3328;
 
 pub(crate) trait Programs: Debug + Send + Sync {
     /// Runs a program to its end, whether it succeeds or not. Only programs
@@ -19,11 +26,12 @@ pub(crate) trait Programs: Debug + Send + Sync {
     fn finish(&self, command: Command) -> io::Result<Ended>;
 
     /// Moves what is at `path` to the user's Trash, and returns where it is
-    /// now. If that fails, the item is still where it was.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "nothing moves items to the Trash yet")
-    )]
+    /// now. If that fails, the item should still be where it was, unless macOS
+    /// moved it without saying where to. The error is
+    /// [`Unsupported`](io::ErrorKind::Unsupported) if its disk has no Trash.
+    ///
+    /// Something else may have taken the place of an item since it was looked
+    /// at, so find out what was moved.
     fn trash(&self, path: &Path) -> io::Result<PathBuf>;
 
     /// Runs a program to its end and returns what it printed. Anything but
@@ -93,15 +101,48 @@ impl Programs for RealPrograms {
         })
     }
 
-    fn trash(&self, _path: &Path) -> io::Result<PathBuf> {
-        Err(io::ErrorKind::Unsupported.into())
+    fn trash(&self, path: &Path) -> io::Result<PathBuf> {
+        // No test in this crate can reach the real Trash, not even by mistake.
+        // Others can't get hold of this.
+        if cfg!(test) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        move_to_trash(path)
     }
+}
+
+/// Asks macOS itself, because of all ways to the Trash this is the only one
+/// that chooses the right Trash for every disk, finds a free name, needs no
+/// permission to control Finder and never deletes instead.
+fn move_to_trash(path: &Path) -> io::Result<PathBuf> {
+    // The thread has no pool of its own to release what macOS returns.
+    autoreleasepool(|_| {
+        // Never ends in a slash, which would lead through a link.
+        let url = NSURL::from_file_path(path).ok_or(io::ErrorKind::InvalidInput)?;
+        let mut moved = None;
+        NSFileManager::defaultManager()
+            .trashItemAtURL_resultingItemURL_error(&url, Some(&mut moved))
+            .map_err(|error| trash_error(&error))?;
+        let moved = moved.and_then(|moved| moved.to_file_path());
+        moved.ok_or_else(|| io::Error::other("macOS didn't say where in the Trash it is"))
+    })
+}
+
+fn trash_error(error: &NSError) -> io::Error {
+    // SAFETY: a constant of Foundation.
+    let cocoa = unsafe { NSCocoaErrorDomain };
+    if error.code() == NO_TRASH && *error.domain() == *cocoa {
+        return io::ErrorKind::Unsupported.into();
+    }
+    io::Error::other(error.localizedDescription().to_string())
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use std::fs;
     use std::sync::{Arc, Mutex};
+
+    use objc2_foundation::NSString;
 
     use super::*;
 
@@ -172,7 +213,7 @@ pub(crate) mod tests {
         fn trash(&self, path: &Path) -> io::Result<PathBuf> {
             let mut state = self.0.lock().unwrap();
             state.recorded.push(format!("trash {}", path.display()));
-            let (within, trash) = state.trash.clone().ok_or(io::ErrorKind::NotFound)?;
+            let (within, trash) = state.trash.clone().ok_or(io::ErrorKind::Unsupported)?;
             // The folder itself, as a link could lead out of the temporary one.
             let folder = fs::canonicalize(path.parent().expect("not the root"))?;
             assert!(folder.starts_with(&within), "{path:?} isn't pretend");
@@ -233,6 +274,51 @@ pub(crate) mod tests {
         assert_eq!(fs::read(second).unwrap(), b"two");
         let record = format!("trash {}", item.display());
         assert_eq!(programs.recorded(), [&*record; 3]);
+    }
+
+    #[test]
+    fn the_real_trash_is_out_of_reach_of_tests() {
+        let temp = tempfile::tempdir().unwrap();
+        let programs = RealPrograms {
+            limit: Duration::from_secs(30),
+        };
+        // Nothing is there, so that this is safe even if it fails.
+        let error = programs.trash(&temp.path().join("missing")).unwrap_err();
+        // Of what is missing, macOS would say something else.
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn only_a_disk_without_a_trash_makes_it_unavailable() {
+        // SAFETY: a constant of Foundation.
+        let cocoa = unsafe { NSCocoaErrorDomain };
+        let other = NSString::from_str("made up");
+        // The codes of `NSFeatureUnsupportedError`, and of having no permission.
+        for (domain, code, unavailable) in [
+            (cocoa, 3328, true),
+            (cocoa, 513, false),
+            (&*other, 3328, false),
+        ] {
+            let error = trash_error(&NSError::new(code, domain));
+            let is_unsupported = error.kind() == io::ErrorKind::Unsupported;
+            assert_eq!(is_unsupported, unavailable, "{domain} {code}");
+            assert!(!error.to_string().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_path_reaches_macos_as_it_is() {
+        for path in [
+            "/pretend/a b%20#?",
+            "/pretend/Zoe\u{301}",
+            "/pretend/Zo\u{eb}",
+        ] {
+            // Without a slash at the end, even if there is a folder.
+            for path in [path, "/usr/bin"].map(Path::new) {
+                let url = NSURL::from_file_path(path).unwrap();
+                assert_eq!(url.to_file_path().unwrap().as_os_str(), path.as_os_str());
+            }
+        }
     }
 
     #[test]
