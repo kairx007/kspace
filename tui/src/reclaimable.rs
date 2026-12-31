@@ -12,6 +12,7 @@ use ratatui::text::{Line, Text};
 use crate::list::List;
 use crate::pace::Pace;
 use crate::page::{self, Name, Page};
+use crate::selection::Selection;
 use crate::status::{self, Subject};
 use crate::text::{self, keep_end, keep_start, printable};
 
@@ -25,7 +26,7 @@ const LEVEL_MIN_WIDTH: u16 = 28;
 /// Taking in this many items takes about a millisecond at most.
 const QUICK_TO_SORT: u64 = 2_000;
 
-/// Only shows what was found. The cursor marks nothing for deletion by itself.
+/// Only shows what was found. The cursor selects nothing by itself.
 pub(crate) struct ReclaimableView {
     subject: Subject,
     totals: BTreeMap<Category, Total>,
@@ -139,6 +140,11 @@ impl ReclaimableView {
         }
     }
 
+    /// Whether the categories are listed, and not the items of one.
+    pub(crate) fn lists_categories(&self) -> bool {
+        self.opened.is_none()
+    }
+
     /// The item at the cursor. A category is none.
     pub(crate) fn item(&self) -> Option<EntryId> {
         self.opened.as_ref()?.list.cursor()
@@ -161,7 +167,13 @@ impl ReclaimableView {
         }
     }
 
-    pub(crate) fn draw(&mut self, scan: &Scan, now: SystemTime, frame: &mut Frame) {
+    pub(crate) fn draw(
+        &mut self,
+        scan: &Scan,
+        selection: &Selection,
+        now: SystemTime,
+        frame: &mut Frame,
+    ) {
         // More may be found wherever the scan hasn't been.
         let scanned = scan.tree().root();
         if let Some(opened) = &mut self.opened {
@@ -175,18 +187,21 @@ impl ReclaimableView {
                 cut_title: keep_start,
                 total: self.totals[&opened.category].size,
                 scanned,
+                // The first are left out first, so those for deleting are last.
                 keys: &[
                     "↑↓ move",
                     "← back",
-                    "d delete",
-                    "Tab folders",
                     "s summary",
+                    "Tab folders",
+                    "Space select",
+                    "d delete",
                     sort,
                     "q quit",
                 ],
+                selection,
             };
             page.draw(scan, frame, |frame, area| {
-                opened.draw_list(scan, now, frame, area);
+                opened.draw_list(scan, selection, now, frame, area);
             });
             return;
         }
@@ -201,6 +216,7 @@ impl ReclaimableView {
             total,
             scanned,
             keys: &CATEGORY_KEYS,
+            selection,
         };
         page.draw(scan, frame, |frame, area| {
             if self.categories.is_empty() {
@@ -252,7 +268,14 @@ impl Opened {
     }
 
     /// Draws the items and, if there is room, more about the one at the cursor.
-    fn draw_list(&mut self, scan: &Scan, now: SystemTime, frame: &mut Frame, area: Rect) {
+    fn draw_list(
+        &mut self,
+        scan: &Scan,
+        selection: &Selection,
+        now: SystemTime,
+        frame: &mut Frame,
+        area: Rect,
+    ) {
         let mut area = area;
         if let Some(id) = self.list.cursor() {
             let evidence = match &self.items[&id].evidence {
@@ -267,7 +290,8 @@ impl Opened {
             area = page::draw_below(details, frame, area);
         }
         self.list.draw(frame, area, |id, width| {
-            item_row(id, &self.items[&id], now, scan, width)
+            let mark = selection.mark(&scan.tree().entry(id), scan.state());
+            item_row(id, mark, &self.items[&id], now, scan, width)
         });
     }
 }
@@ -305,9 +329,15 @@ fn category_row(
     name.after(page::size_and_bar(mark, total.size, all, width), width)
 }
 
-fn item_row(id: EntryId, item: &Item, now: SystemTime, scan: &Scan, width: u16) -> Line<'static> {
+fn item_row(
+    id: EntryId,
+    mark: char,
+    item: &Item,
+    now: SystemTime,
+    scan: &Scan,
+    width: u16,
+) -> Line<'static> {
     let entry = scan.tree().entry(id);
-    let mark = status::mark(&entry, scan.state());
     let mut start = page::mark_and_size(mark, entry.size, width);
     if width >= LEVEL_MIN_WIDTH {
         start += &format!("{:<7} ", status::level(item.level));

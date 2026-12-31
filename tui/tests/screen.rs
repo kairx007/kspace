@@ -1121,7 +1121,7 @@ fn opening_a_category_lists_its_items_with_level_size_age_and_evidence() {
         "projects/engine/target                                                          ",
         "Evidence: Cargo.toml                                                            ",
         "Scan finished: 33 items, 21.8 GB found                                          ",
-        "Total 8.0 GB      ← back  d delete  Tab folders  s summary  o sort: size  q quit",
+        "Total 8.0 GB           Tab folders  Space select  d delete  o sort: size  q quit",
     ]);
 
     screen.press('j');
@@ -1347,8 +1347,9 @@ fn nothing_is_selected_automatically_or_looks_like_it() {
         screen.press(key);
     }
     for text in seen {
-        // The key is always listed.
-        let lower = text.to_lowercase().replace("d delete", "");
+        // The keys are always listed.
+        let lower = text.to_lowercase();
+        let lower = lower.replace("space select", "").replace("d delete", "");
         for hint in ["select", "delete", "trash", "[", "✓", "✔", "●", "*"] {
             assert!(!lower.contains(hint), "{hint:?} in\n{text}");
         }
@@ -1543,7 +1544,7 @@ fn narrow_and_low_windows_keep_what_matters_most() {
         ">   5.0 GB Safe        3 days  …ngine/target/",
         "    3.0 GB Careful    2 years  …chive/target/",
         "Scan finished: 33 items, 21.8 GB found       ",
-        "Total 8.0 GB  s summary  o sort: size  q quit",
+        "Total 8.0 GB   d delete  o sort: size  q quit",
     ]);
 
     let mut screen = reclaimable(sample::reclaimable(), 30, 3);

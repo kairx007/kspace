@@ -8,10 +8,11 @@ use std::ffi::OsStr;
 use std::path::Path;
 
 use kspace_core::{
-    Allowed, Deletion, EntryKind, Failure, Gone, ItemResult, Level, Method, Outcome, Request, Scan,
-    ScannedItem, Space, UnsavedWork, Warning,
+    Allowed, Checking, Deletion, EntryKind, Failure, Gone, ItemResult, Level, Method, Outcome,
+    Refusal, Request, Scan, ScannedItem, Space, UnsavedWork, Warning,
 };
 
+use super::{LeftOut, Ready, total};
 use crate::status;
 use crate::text::{self, count, printable, size};
 
@@ -195,6 +196,10 @@ impl Body {
             self.outcome(result);
             self.gap();
         }
+        self.space(deletion);
+    }
+
+    fn space(&mut self, deletion: &Deletion) {
         let Space {
             in_trash, freed, ..
         } = deletion.space();
@@ -208,6 +213,177 @@ impl Body {
             self.gap();
             self.say("Some of this may be missing from the history:");
             self.quote_sentence(problem);
+        }
+    }
+
+    /// One of many, in a single line if it fits.
+    fn row(&mut self, item: &ScannedItem) {
+        let start = format!("{INDENT}{:>8}  ", size(item.size()));
+        self.hang(&start, &printable(item.path().as_os_str()));
+    }
+
+    fn rows<'a>(&mut self, items: impl IntoIterator<Item = &'a ScannedItem>) {
+        for item in items {
+            self.row(item);
+        }
+    }
+
+    pub(super) fn checking(&mut self, checking: &Checking) {
+        let results = checking.results();
+        let done = results.iter().flatten().count();
+        self.say("Checking for unsaved work and running programs…");
+        self.say(&format!(
+            "{done} of {} done",
+            count(results.len() as u64, "item", "items")
+        ));
+    }
+
+    /// Everything that is about to be deleted. What is out of the ordinary comes
+    /// before what may be a long list.
+    pub(super) fn selection(&mut self, ready: &[Ready], left_out: &[LeftOut]) {
+        let number = count(ready.len() as u64, "Safe item", "Safe items");
+        let total = total(ready.iter().map(|ready| &ready.item));
+        self.say(&format!("{number}, {} in total.", size(total)));
+        if !left_out.is_empty() {
+            self.left_out(left_out);
+        }
+        let (plain, warned): (Vec<_>, Vec<_>) = ready
+            .iter()
+            .partition(|ready| ready.found.warnings.is_empty());
+        for Ready { item, found } in warned {
+            self.gap();
+            self.say("To delete, with a warning:");
+            self.path(item);
+            self.fact("Size", &size(item.size()));
+            self.warnings(found);
+        }
+        if !plain.is_empty() {
+            self.gap();
+            self.say("To delete:");
+            self.rows(plain.into_iter().map(|ready| &ready.item));
+        }
+    }
+
+    pub(super) fn left_out(&mut self, left_out: &[LeftOut]) {
+        for LeftOut {
+            item,
+            reason,
+            found,
+            ..
+        } in left_out
+        {
+            self.gap();
+            self.say("Left out, so it stays:");
+            self.path(item);
+            self.quote_sentence(reason);
+            if let Some(found) = found {
+                self.warnings(found);
+            }
+        }
+        if left_out.iter().any(|left_out| left_out.found.is_some()) {
+            self.gap();
+            self.say("To delete one at a time, clear the selection with Space first.");
+        }
+    }
+
+    pub(super) fn selection_progress(
+        &mut self,
+        deletion: &Deletion,
+        stopping: bool,
+        quitting: bool,
+    ) {
+        let progress = deletion.progress();
+        let (mut items, mut all, mut method, mut failed) = (0, 0, Method::Trash, 0);
+        for result in deletion.results() {
+            items += 1;
+            all += result.request.item().size();
+            method = result.request.method();
+            failed += u64::from(matches!(
+                result.outcome,
+                Some(Outcome::Failed(_) | Outcome::Refused(_))
+            ));
+        }
+        self.say(match method {
+            Method::Trash => "Moving to the Trash…",
+            Method::Permanent => "Deleting permanently…",
+        });
+        let done = progress.space.min(all);
+        let items = count(items, "item", "items");
+        let (part, whole) = (size(done), size(all));
+        self.say(&format!(
+            "{} of {items} done, {part} of {whole}",
+            progress.done
+        ));
+        self.say(&text::bar(done, all));
+        match progress.current {
+            Some(request) => self.fact("Now", &printable(request.item().path().as_os_str())),
+            None if progress.done > 0 => self.say("Finishing…"),
+            None => self.say("Starting…"),
+        }
+        if failed > 0 {
+            let failed = count(failed, "item", "items");
+            self.say(&format!("{failed} not deleted. The result says why."));
+        }
+        if stopping {
+            self.gap();
+            self.say("Stopping after this item. The rest stays as it is.");
+        }
+        if quitting {
+            self.say("kspace then quits, unless there is something to tell.");
+        }
+    }
+
+    /// Whatever went wrong comes before the rest.
+    pub(super) fn selection_results(&mut self, deletion: &Deletion, left_out: &[LeftOut]) {
+        let (mut gone, mut untouched) = (Vec::new(), Vec::new());
+        let (mut failed, mut refused) = (Vec::new(), Vec::new());
+        let mut method = Method::Trash;
+        for result in deletion.results() {
+            let item = result.request.item();
+            method = result.request.method();
+            match result.outcome {
+                Some(Outcome::Trashed | Outcome::Deleted) => gone.push(item),
+                Some(Outcome::Refused(Refusal::Stopped)) | None => untouched.push(item),
+                Some(Outcome::Failed(_)) => failed.push(result),
+                Some(Outcome::Refused(_)) => refused.push(result),
+            }
+        }
+        let what = match method {
+            Method::Trash => "moved to the Trash",
+            Method::Permanent => "deleted permanently",
+        };
+        for (number, what) in [
+            (gone.len(), what),
+            (failed.len(), "failed"),
+            (refused.len(), "refused"),
+            (untouched.len(), "not started on"),
+            (left_out.len(), "left out before"),
+        ] {
+            if number > 0 {
+                let items = count(number as u64, "item", "items");
+                self.say(&format!("{items} {what}"));
+            }
+        }
+        self.gap();
+        self.space(deletion);
+        for result in failed.into_iter().chain(refused) {
+            self.gap();
+            self.outcome(result);
+        }
+        self.left_out(left_out);
+        let went_well = match method {
+            Method::Trash => "Moved to the Trash:",
+            Method::Permanent => "Deleted permanently:",
+        };
+        for (label, items) in [
+            ("Not started on, as the deletion was stopped:", untouched),
+            (went_well, gone),
+        ] {
+            if !items.is_empty() {
+                self.gap();
+                self.say(label);
+                self.rows(items);
+            }
         }
     }
 
