@@ -993,7 +993,15 @@ fn a_repo_that_is_not_understood_is_never_clean() {
 #[test]
 fn a_new_way_to_store_refs_is_not_understood() {
     let folder = Folder::new();
-    folder.git("", &["init", "-q", "--ref-format=reftable", "repo"]);
+    folder.git("", &["init", "-q", "repo"]);
+    assert_eq!(folder.found("repo"), only("repo", [NoRemote]));
+
+    // As `git init --ref-format=reftable` leaves it, which older versions of
+    // git don't know.
+    folder.git("repo", &["config", "core.repositoryformatversion", "1"]);
+    folder.git("repo", &["config", "extensions.refstorage", "reftable"]);
+    folder.write("repo/.git/HEAD", "ref: refs/heads/.invalid\n");
+    folder.write("repo/.git/reftable/tables.list", "");
 
     assert_eq!(folder.found("repo"), only("repo", [Unchecked]));
 }
