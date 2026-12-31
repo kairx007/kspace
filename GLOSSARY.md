@@ -58,6 +58,10 @@ _Avoid_: Dirty, uncommitted changes
 Describes an item that a running program appears to be using. It is a warning and doesn't change the item's level.
 _Avoid_: Locked, active, busy
 
+**History**:
+The lasting record of every item kspace was asked to delete, and what came of it.
+_Avoid_: Log, journal, report
+
 ### Space
 
 **Size**:
