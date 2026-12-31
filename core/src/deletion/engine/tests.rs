@@ -3,6 +3,8 @@
 //! can reach anything else. Only the test of a real firmlink looks at this Mac,
 //! without an engine, so it can delete nothing.
 
+mod history;
+
 use std::ffi::OsStr;
 use std::fs::{self, File, Permissions};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};

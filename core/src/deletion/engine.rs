@@ -9,6 +9,7 @@ use std::thread;
 
 use rustix::fs::Stat;
 
+use super::history::History;
 use super::in_use::OpenFiles;
 use super::recheck::{Context, Rechecked, uncertain};
 use super::removal::{AtMoment, Moment, Removal};
@@ -72,13 +73,17 @@ impl Deleter for Engine {
         let (deletion, reporter) = Deletion::channel(&requests);
         let parts = Arc::clone(&self.0);
         thread::spawn(move || {
+            let history = History::new(parts.mac(), &requests, &reporter);
             for (index, request) in requests.iter().enumerate() {
                 if reporter.is_stopped() {
-                    break;
+                    history.ended(index, &Outcome::Refused(Refusal::Stopped));
+                    continue;
                 }
                 reporter.started(index);
+                history.started(index);
                 let outcome = parts.delete(request, requests.len() == 1, &reporter);
-                reporter.ended(index, outcome);
+                reporter.ended(index, outcome.clone());
+                history.ended(index, &outcome);
             }
             reporter.finish(None);
         });

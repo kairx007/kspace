@@ -138,6 +138,8 @@ const HOME_FILES: &[&str] = &[
     ".gnupg",
     ".ssh",
     "Library/Accounts",
+    // The history of deletions, which kspace itself keeps there.
+    "Library/Application Support/kspace",
     "Library/IdentityServices",
     "Library/Keychains",
 ];

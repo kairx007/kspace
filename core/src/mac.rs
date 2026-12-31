@@ -507,6 +507,14 @@ pub(crate) mod tests {
                 ..self
             }
         }
+
+        /// The same Mac with this home folder.
+        pub(crate) fn with_home(self, home: &Path) -> Self {
+            Self {
+                home: Some(home.into()),
+                ..self
+            }
+        }
     }
 
     fn plist(content: &str) -> String {

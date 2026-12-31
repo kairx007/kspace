@@ -12,6 +12,7 @@ mod background;
     expect(dead_code, reason = "the kspace command can't delete yet")
 )]
 mod engine;
+mod history;
 mod in_use;
 mod recheck;
 mod removal;
