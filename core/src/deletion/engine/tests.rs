@@ -3,7 +3,9 @@
 //! can reach anything else. Only the test of a real firmlink looks at this Mac,
 //! without an engine, so it can delete nothing.
 
+mod freed;
 mod history;
+mod trash;
 
 use std::ffi::OsStr;
 use std::fs::{self, File, Permissions};
@@ -104,10 +106,20 @@ impl Setup {
         mac: impl Fn() -> io::Result<Mac> + Send + Sync + 'static,
         at: impl Fn(Moment, &Path) + Send + Sync + 'static,
     ) -> Engine {
+        self.engine_with(mac, |_| Some(0), at)
+    }
+
+    fn engine_with(
+        &self,
+        mac: impl Fn() -> io::Result<Mac> + Send + Sync + 'static,
+        free_space: impl Fn(&OwnedFd) -> Option<u64> + Send + Sync + 'static,
+        at: impl Fn(Moment, &Path) + Send + Sync + 'static,
+    ) -> Engine {
         Engine(Arc::new(Parts {
             mac: Box::new(mac),
             environment: self.environment(),
             is_cloud_only: self.is_cloud_only,
+            free_space: Box::new(free_space),
             at: Box::new(at),
         }))
     }
@@ -130,16 +142,23 @@ fn allowed(level: Level) -> Allowed {
     }
 }
 
+const METHODS: [Method; 2] = [Method::Permanent, Method::Trash];
+
 /// A request in which all that the user has to do is right.
 fn request(item: &ScannedItem) -> Request {
+    request_by(Method::Permanent, item)
+}
+
+fn request_by(method: Method, item: &ScannedItem) -> Request {
     let name = item.name().into_owned();
-    Request::new(item.clone(), Method::Permanent, allowed(Careful)).typed(name)
+    Request::new(item.clone(), method, allowed(Careful)).typed(name)
 }
 
 fn delete(engine: &Engine, requests: Vec<Request>) -> Vec<Outcome> {
     let mut deletion = engine.delete(requests);
     deletion.wait();
-    assert_eq!(deletion.space().freed, None);
+    // The free space of a pretend Mac never changes.
+    assert_eq!(deletion.space().freed, Some(0));
     let outcomes = deletion.results().map(|result| result.outcome.cloned());
     outcomes.map(|outcome| outcome.unwrap()).collect()
 }
@@ -148,25 +167,39 @@ fn delete_one(engine: &Engine, item: &ScannedItem) -> Outcome {
     delete(engine, vec![request(item)]).remove(0)
 }
 
+fn trash_one(engine: &Engine, item: &ScannedItem) -> Outcome {
+    delete(engine, vec![request_by(Method::Trash, item)]).remove(0)
+}
+
 fn check(engine: &Engine, item: &ScannedItem) -> Checked {
     let mut checking = engine.check(vec![item.clone()]);
     checking.wait();
     checking.results()[0].clone().unwrap()
 }
 
-/// Checks that an item is refused for this reason both before the user chooses
-/// and at the deletion.
+/// Which file or folder is at a path, if any.
+fn inode(path: &Path) -> Option<u64> {
+    path.symlink_metadata().ok().map(|found| found.ino())
+}
+
+/// Checks that an item is refused for this reason before the user chooses and
+/// at the deletion, whichever way it is asked for, and stays where it is.
 #[track_caller]
 fn assert_refused(engine: &Engine, item: &ScannedItem, refusal: &Refusal) {
     assert_eq!(check(engine, item).as_ref(), Err(refusal));
-    assert_eq!(delete_one(engine, item), Outcome::Refused(refusal.clone()));
+    let before = inode(item.path());
+    for method in METHODS {
+        let outcome = delete(engine, vec![request_by(method, item)]);
+        assert_eq!(outcome, [Outcome::Refused(refusal.clone())], "{method:?}");
+        assert_eq!(inode(item.path()), before, "{method:?}");
+    }
 }
 
 /// The same for an item that can't be judged, for a reason with this in it.
 #[track_caller]
 fn assert_uncertain(engine: &Engine, item: &ScannedItem, expected: &str) {
     let refused = check(engine, item).unwrap_err();
-    assert_eq!(delete_one(engine, item), Outcome::Refused(refused.clone()));
+    assert_refused(engine, item, &refused);
     let Refusal::Uncertain { reason } = refused else {
         panic!("{refused:?}");
     };
@@ -247,9 +280,12 @@ fn a_careful_item_takes_its_name_and_goes_alone() {
         let outcome = delete(&setup.engine(), vec![request]);
         assert_eq!(outcome, [Outcome::Refused(Refusal::NameNeeded)]);
     }
-    let both = vec![request(&item), request(&setup.item("letter"))];
-    let refused = Outcome::Refused(Refusal::OnlyAlone);
-    assert_eq!(delete(&setup.engine(), both), [refused.clone(), refused]);
+    for method in METHODS {
+        let both = ["notes", "letter"].map(|path| request_by(method, &setup.item(path)));
+        let refused = Outcome::Refused(Refusal::OnlyAlone);
+        let outcomes = delete(&setup.engine(), both.into());
+        assert_eq!(outcomes, [refused.clone(), refused], "{method:?}");
+    }
     assert!(setup.exists("notes/one") && setup.exists("letter"));
 }
 
@@ -496,18 +532,20 @@ fn no_other_way_to_write_a_path_gets_around_the_rules() {
         }
         let item = claimed_as_is(&path);
         assert!(check(&setup.engine(), &item).is_err(), "{path:?}");
-        let outcome = delete_one(&setup.engine(), &item);
-        assert!(
-            matches!(outcome, Outcome::Refused(_)),
-            "{path:?}: {outcome:?}"
-        );
+        for outcome in [delete_one, trash_one].map(|delete| delete(&setup.engine(), &item)) {
+            assert!(
+                matches!(outcome, Outcome::Refused(_)),
+                "{path:?}: {outcome:?}"
+            );
+        }
         assert!(path.symlink_metadata().is_ok(), "{path:?}");
     }
     for path in ["relative", "../notes"] {
         let identity = setup.item("notes").identity();
         let item = claimed(Path::new(path), EntryKind::Folder, identity);
-        let outcome = delete_one(&setup.engine(), &item);
-        assert!(matches!(outcome, Outcome::Refused(_)), "{outcome:?}");
+        for outcome in [delete_one, trash_one].map(|delete| delete(&setup.engine(), &item)) {
+            assert!(matches!(outcome, Outcome::Refused(_)), "{outcome:?}");
+        }
     }
 }
 
@@ -566,31 +604,33 @@ fn a_disk_attached_by_the_other_path_of_a_firmlink_is_refused() {
 
 #[test]
 fn a_disk_attached_after_the_recheck_is_noticed() {
-    let mut setup = Setup::new();
-    let item = setup.item("notes");
-    let before = setup.pretend.mac.clone();
-    let path = format!("{HOME}/projects/notes/inner");
-    setup.pretend.attach(&path, "/dev/disk7s1", "exfat", true);
-    let after = setup.pretend.mac.clone();
-    let attached = Arc::new(AtomicBool::new(false));
-    let now = Arc::clone(&attached);
-    let mac = move || {
-        Ok(if now.load(Ordering::Relaxed) {
-            after.clone()
-        } else {
-            before.clone()
-        })
-    };
-    let engine = setup.engine_on(mac, move |moment, _| {
-        if moment == Moment::Rechecked {
-            attached.store(true, Ordering::Relaxed);
-        }
-    });
+    for method in METHODS {
+        let mut setup = Setup::new();
+        let item = setup.item("notes");
+        let before = setup.pretend.mac.clone();
+        let path = format!("{HOME}/projects/notes/inner");
+        setup.pretend.attach(&path, "/dev/disk7s1", "exfat", true);
+        let after = setup.pretend.mac.clone();
+        let attached = Arc::new(AtomicBool::new(false));
+        let now = Arc::clone(&attached);
+        let mac = move || {
+            Ok(if now.load(Ordering::Relaxed) {
+                after.clone()
+            } else {
+                before.clone()
+            })
+        };
+        let engine = setup.engine_on(mac, move |moment, _| {
+            if moment == Moment::Rechecked {
+                attached.store(true, Ordering::Relaxed);
+            }
+        });
 
-    let path = setup.path("notes/inner");
-    let refused = Outcome::Refused(Refusal::HoldsDisk { path });
-    assert_eq!(delete_one(&engine, &item), refused);
-    assert!(setup.exists("notes/one"));
+        let path = setup.path("notes/inner");
+        let refused = Outcome::Refused(Refusal::HoldsDisk { path });
+        assert_eq!(delete(&engine, vec![request_by(method, &item)]), [refused]);
+        assert!(setup.exists("notes/one"));
+    }
 }
 
 /// A small disk image, which really is another disk. Detached at the end.
@@ -610,10 +650,21 @@ fn hdiutil(arguments: &[&OsStr]) {
 
 impl Image {
     fn new() -> Self {
+        Self::formatted("HFS+")
+    }
+
+    fn formatted(file_system: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("disk.dmg");
         let options = [
-            "create", "-quiet", "-size", "4m", "-fs", "HFS+", "-volname", "kspace",
+            "create",
+            "-quiet",
+            "-size",
+            "4m",
+            "-volname",
+            "KSPACE",
+            "-fs",
+            file_system,
         ];
         let mut arguments: Vec<_> = options.iter().map(OsStr::new).collect();
         arguments.push(file.as_os_str());
@@ -704,35 +755,39 @@ fn an_item_partly_in_the_cloud_is_refused() {
 
 #[test]
 fn an_item_that_became_careful_is_refused() {
-    let setup = Setup::new();
-    let item = setup.item("shop/node_modules");
-    let seen = check(&setup.engine(), &item).unwrap();
-    let request = Request::new(item.clone(), Method::Permanent, seen).typed("node_modules");
-    fs::remove_file(setup.path("shop/package.json")).unwrap();
+    for method in METHODS {
+        let setup = Setup::new();
+        let item = setup.item("shop/node_modules");
+        let seen = check(&setup.engine(), &item).unwrap();
+        let request = Request::new(item.clone(), method, seen).typed("node_modules");
+        fs::remove_file(setup.path("shop/package.json")).unwrap();
 
-    let outcome = delete(&setup.engine(), vec![request]);
+        let outcome = delete(&setup.engine(), vec![request]);
 
-    assert_eq!(outcome, [Outcome::Refused(Refusal::Changed)]);
-    assert_eq!(check(&setup.engine(), &item), Ok(allowed(Careful)));
-    assert!(setup.exists("shop/node_modules/pad/index.js"));
+        assert_eq!(outcome, [Outcome::Refused(Refusal::Changed)]);
+        assert_eq!(check(&setup.engine(), &item), Ok(allowed(Careful)));
+        assert!(setup.exists("shop/node_modules/pad/index.js"));
+    }
 }
 
 #[test]
 fn evidence_that_goes_away_after_the_recheck_counts_too() {
-    let setup = Setup::new();
-    let item = setup.item("shop/node_modules");
-    let evidence = setup.path("shop/package.json");
-    let engine = setup.engine_at(move |moment, _| {
-        if moment == Moment::Rechecked {
-            fs::remove_file(&evidence).unwrap();
-        }
-    });
-    let request = Request::new(item, Method::Permanent, allowed(Safe));
+    for method in METHODS {
+        let setup = Setup::new();
+        let item = setup.item("shop/node_modules");
+        let evidence = setup.path("shop/package.json");
+        let engine = setup.engine_at(move |moment, _| {
+            if moment == Moment::Rechecked {
+                fs::remove_file(&evidence).unwrap();
+            }
+        });
+        let request = Request::new(item, method, allowed(Safe));
 
-    let outcome = delete(&engine, vec![request]);
+        let outcome = delete(&engine, vec![request]);
 
-    assert_eq!(outcome, [Outcome::Refused(Refusal::Changed)]);
-    assert!(setup.exists("shop/node_modules/pad/index.js"));
+        assert_eq!(outcome, [Outcome::Refused(Refusal::Changed)]);
+        assert!(setup.exists("shop/node_modules/pad/index.js"));
+    }
 }
 
 #[test]
@@ -798,6 +853,7 @@ fn a_repo_in_at_or_around_an_item_is_never_passed_over() {
         // Not without having seen it, and even a safe item takes its name.
         let unseen = Outcome::Refused(Refusal::UnseenWork);
         assert_eq!(delete_one(&setup.engine(), &item), unseen);
+        assert_eq!(trash_one(&setup.engine(), &item), unseen);
         let request = Request::new(item.clone(), Method::Permanent, found);
         let unnamed = delete(&setup.engine(), vec![request.clone()]);
         assert_eq!(unnamed, [Outcome::Refused(Refusal::NameNeeded)]);
@@ -809,44 +865,48 @@ fn a_repo_in_at_or_around_an_item_is_never_passed_over() {
 
 #[test]
 fn an_item_with_a_repo_inside_follows_the_stricter_rule() {
-    let setup = Setup::new();
-    setup
-        .pretend
-        .touch(&format!("{HOME}/projects/shop/node_modules/fork/.git/HEAD"));
-    let item = setup.item("shop/node_modules");
-    let found = check(&setup.engine(), &item).unwrap();
-    assert_eq!(found.level, Careful);
-    // The interface can't make it safe again.
-    let seen = Allowed {
-        level: Safe,
-        ..found
-    };
-    let request = Request::new(item, Method::Permanent, seen).typed("node_modules");
-    let outcome = delete(&setup.engine(), vec![request]);
-    assert_eq!(outcome, [Outcome::Refused(Refusal::Changed)]);
-    assert!(setup.exists("shop/node_modules/fork/.git/HEAD"));
+    for method in METHODS {
+        let setup = Setup::new();
+        setup
+            .pretend
+            .touch(&format!("{HOME}/projects/shop/node_modules/fork/.git/HEAD"));
+        let item = setup.item("shop/node_modules");
+        let found = check(&setup.engine(), &item).unwrap();
+        assert_eq!(found.level, Careful);
+        // The interface can't make it safe again.
+        let seen = Allowed {
+            level: Safe,
+            ..found
+        };
+        let request = Request::new(item, method, seen).typed("node_modules");
+        let outcome = delete(&setup.engine(), vec![request]);
+        assert_eq!(outcome, [Outcome::Refused(Refusal::Changed)]);
+        assert!(setup.exists("shop/node_modules/fork/.git/HEAD"));
+    }
 }
 
 #[test]
 fn an_item_holding_files_that_git_tracks_is_careful() {
-    let setup = Setup::new();
-    let item = setup.item("shop/node_modules");
-    assert_eq!(item.level(), Safe);
-    // An index that can't be understood may list anything.
-    setup
-        .pretend
-        .touch(&format!("{HOME}/projects/shop/.git/HEAD"));
-    fs::write(setup.path("shop/.git/index"), "?").unwrap();
+    for method in METHODS {
+        let setup = Setup::new();
+        let item = setup.item("shop/node_modules");
+        assert_eq!(item.level(), Safe);
+        // An index that can't be understood may list anything.
+        setup
+            .pretend
+            .touch(&format!("{HOME}/projects/shop/.git/HEAD"));
+        fs::write(setup.path("shop/.git/index"), "?").unwrap();
 
-    let found = check(&setup.engine(), &item).unwrap();
-    assert_eq!(found.level, Careful);
-    let seen = Allowed {
-        level: Safe,
-        ..found
-    };
-    let request = Request::new(item, Method::Permanent, seen).typed("node_modules");
-    let outcome = delete(&setup.engine(), vec![request]);
-    assert_eq!(outcome, [Outcome::Refused(Refusal::Changed)]);
+        let found = check(&setup.engine(), &item).unwrap();
+        assert_eq!(found.level, Careful);
+        let seen = Allowed {
+            level: Safe,
+            ..found
+        };
+        let request = Request::new(item, method, seen).typed("node_modules");
+        let outcome = delete(&setup.engine(), vec![request]);
+        assert_eq!(outcome, [Outcome::Refused(Refusal::Changed)]);
+    }
 }
 
 #[test]
@@ -901,51 +961,48 @@ fn repeated_and_overlapping_requests_are_safe() {
 }
 
 #[test]
-fn the_trash_is_refused_and_never_becomes_a_permanent_deletion() {
-    let setup = Setup::new();
-    let item = setup.item("notes");
-    let trash = Request::new(item, Method::Trash, allowed(Careful));
-    let outcome = delete(&setup.engine(), vec![trash.clone()]);
-    assert_eq!(outcome, [Outcome::Refused(Refusal::TrashUnavailable)]);
-    assert!(setup.exists("notes/one"));
-    // The same checks come first.
-    fs::write(setup.path("notes/new"), "").unwrap();
-    let outcome = delete(&setup.engine(), vec![trash]);
-    assert_eq!(outcome, [Outcome::Refused(Refusal::Changed)]);
-}
-
-#[test]
 fn a_stopped_deletion_starts_on_nothing_more() {
-    let setup = Setup::new();
-    let safe = |path| Request::new(setup.item(path), Method::Permanent, allowed(Safe));
-    let requests = vec![safe("shop/node_modules"), safe("site/node_modules")];
-    let (reached, wait) = std::sync::mpsc::channel();
-    let (go_on, stopped) = std::sync::mpsc::channel::<()>();
-    let stopped = Mutex::new(stopped);
-    let engine = setup.engine_at(move |moment, _| {
-        if moment == Moment::Rechecked {
-            reached.send(()).unwrap();
-            stopped.lock().unwrap().recv().unwrap();
-        }
-    });
+    for (method, done) in METHODS
+        .into_iter()
+        .zip([Outcome::Deleted, Outcome::Trashed])
+    {
+        let setup = Setup::new();
+        let safe = |path| Request::new(setup.item(path), method, allowed(Safe));
+        let requests = vec![safe("shop/node_modules"), safe("site/node_modules")];
+        let (reached, wait) = std::sync::mpsc::channel();
+        let (go_on, stopped) = std::sync::mpsc::channel::<()>();
+        let stopped = Mutex::new(stopped);
+        let engine = setup.engine_at(move |moment, _| {
+            if moment == Moment::Rechecked {
+                reached.send(()).unwrap();
+                stopped.lock().unwrap().recv().unwrap();
+            }
+        });
 
-    let mut deletion = engine.delete(requests);
-    wait.recv().unwrap();
-    deletion.stop();
-    go_on.send(()).unwrap();
-    deletion.wait();
+        let mut deletion = engine.delete(requests);
+        wait.recv().unwrap();
+        deletion.stop();
+        go_on.send(()).unwrap();
+        deletion.wait();
 
-    let outcomes: Vec<_> = deletion.results().map(|r| r.outcome.unwrap()).collect();
-    assert_eq!(
-        outcomes,
-        [&Outcome::Deleted, &Outcome::Refused(Refusal::Stopped)]
-    );
-    assert!(setup.exists("site/node_modules/pad/index.js"));
+        let outcomes: Vec<_> = deletion.results().map(|r| r.outcome.unwrap()).collect();
+        assert_eq!(outcomes, [&done, &Outcome::Refused(Refusal::Stopped)]);
+        assert!(setup.exists("site/node_modules/pad/index.js"));
+    }
 }
 
 /// Deletes `notes` while something takes the place of `swapped`, once, at
 /// this moment for the entry `at`. What was there is kept as `kept`.
 fn swap(
+    when: (Moment, &str),
+    swapped: &str,
+    replace: impl Fn(&Path, &Path) + Send + Sync + 'static,
+) -> (Setup, Outcome) {
+    swap_by(Method::Permanent, when, swapped, replace)
+}
+
+fn swap_by(
+    method: Method,
     (moment, at): (Moment, &str),
     swapped: &str,
     replace: impl Fn(&Path, &Path) + Send + Sync + 'static,
@@ -964,7 +1021,8 @@ fn swap(
             replace(&swapped, &precious);
         }
     });
-    let outcome = delete_one(&engine, &setup.item("notes"));
+    let request = request_by(method, &setup.item("notes"));
+    let outcome = delete(&engine, vec![request]).remove(0);
     for file in ["one", "inner/three", "notes/one"] {
         let file = setup.pretend.root.join(HOME).join("precious").join(file);
         assert!(file.exists(), "{file:?}");

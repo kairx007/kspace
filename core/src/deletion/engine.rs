@@ -3,6 +3,7 @@
 
 use std::cell::OnceCell;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::thread;
@@ -13,6 +14,8 @@ use super::history::History;
 use super::in_use::OpenFiles;
 use super::recheck::{Context, Rechecked, uncertain};
 use super::removal::{AtMoment, Moment, Removal};
+use super::space::{Freed, free_space};
+use super::trashing::trash;
 use super::{
     Allowed, Checked, Checking, Deleter, Deletion, DeletionReporter, Method, Outcome, Refusal,
     Request,
@@ -21,6 +24,8 @@ use crate::check::Environment;
 use crate::cloud;
 use crate::item::ScannedItem;
 use crate::mac::Mac;
+
+type FreeSpace = dyn Fn(&OwnedFd) -> Option<u64> + Send + Sync;
 
 /// A [`Deleter`] for a Mac that may be a pretend one. It deletes only inside
 /// the root of that Mac.
@@ -33,6 +38,8 @@ struct Parts {
     environment: Environment,
     /// A parameter for the same reason as in a scan.
     is_cloud_only: fn(&Stat) -> bool,
+    /// How much space is free on the disk that holds a folder, in bytes.
+    free_space: Box<FreeSpace>,
     /// Does nothing, except in tests.
     at: Box<AtMoment>,
 }
@@ -47,6 +54,7 @@ impl Engine {
             mac: Box::new(mac),
             environment,
             is_cloud_only: cloud::is_cloud_only,
+            free_space: Box::new(free_space),
             at: Box::new(|_, _| {}),
         }))
     }
@@ -74,6 +82,7 @@ impl Deleter for Engine {
         let parts = Arc::clone(&self.0);
         thread::spawn(move || {
             let history = History::new(parts.mac(), &requests, &reporter);
+            let mut freed = Freed::default();
             for (index, request) in requests.iter().enumerate() {
                 if reporter.is_stopped() {
                     history.ended(index, &Outcome::Refused(Refusal::Stopped));
@@ -81,11 +90,11 @@ impl Deleter for Engine {
                 }
                 reporter.started(index);
                 history.started(index);
-                let outcome = parts.delete(request, requests.len() == 1, &reporter);
+                let outcome = parts.delete(request, requests.len() == 1, &reporter, &mut freed);
                 reporter.ended(index, outcome.clone());
                 history.ended(index, &outcome);
             }
-            reporter.finish(None);
+            reporter.finish(freed.total());
         });
         deletion
     }
@@ -124,7 +133,7 @@ impl Parts {
 
     /// Makes every check right before an item is deleted, whichever way. What
     /// uses the item isn't looked up again, as it is no reason to refuse.
-    fn approve(&self, request: &Request, alone: bool) -> Result<Rechecked, Refusal> {
+    fn approve(&self, request: &Request, alone: bool) -> Result<(Rechecked, Mac), Refusal> {
         let found = Rechecked::new(
             request.item(),
             &self.mac()?,
@@ -140,20 +149,29 @@ impl Parts {
         };
         request.confirm(&allowed, alone)?;
         (self.at)(Moment::Rechecked, request.item().path());
-        found.last_look(request, &self.mac()?, &self.context())?;
-        Ok(found)
+        let mac = self.mac()?;
+        found.last_look(request, &mac, &self.context())?;
+        Ok((found, mac))
     }
 
-    fn delete(&self, request: &Request, alone: bool, reporter: &DeletionReporter) -> Outcome {
-        let item = match self.approve(request, alone) {
-            Ok(item) => item,
+    fn delete(
+        &self,
+        request: &Request,
+        alone: bool,
+        reporter: &DeletionReporter,
+        freed: &mut Freed,
+    ) -> Outcome {
+        let (item, mac) = match self.approve(request, alone) {
+            Ok(approved) => approved,
             Err(refusal) => return Outcome::Refused(refusal),
         };
         match request.method() {
-            Method::Trash => Outcome::Refused(Refusal::TrashUnavailable),
+            Method::Trash => trash(&item, mac.programs(), &*self.at),
             Method::Permanent => {
                 let report = |size| reporter.removed(size);
-                Removal::new(&item, &*self.at, self.is_cloud_only, &report).run()
+                let removal = Removal::new(&item, &*self.at, self.is_cloud_only, &report);
+                let free_space = || (self.free_space)(&item.folder);
+                freed.measure(free_space, || removal.run())
             }
         }
     }
