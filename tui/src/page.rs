@@ -8,6 +8,7 @@ use ratatui::style::Stylize;
 use ratatui::text::{Line, Text};
 
 use crate::footer;
+use crate::selection::Selection;
 use crate::status::{self, Subject};
 use crate::text::{self, keep_start};
 
@@ -17,8 +18,13 @@ const SIZE_MIN_WIDTH: u16 = 18;
 const BAR_MIN_WIDTH: u16 = 30;
 /// Fits any size with a mark for being too low.
 const TOTAL_MIN_WIDTH: u16 = 9;
-/// Lower windows leave out the line about the whole scan.
+/// Lower windows leave out the line about the whole scan. A selection takes one
+/// line more.
 const PROGRESS_MIN_HEIGHT: u16 = 4;
+/// Lower windows leave out the title to show the selection.
+const TITLE_MIN_HEIGHT: u16 = 4;
+/// In a single row, the selection says no more than fits in this beside a note.
+const SHORT_SELECTION: u16 = 30;
 /// How much of the list anything drawn below it has to leave.
 const LIST_MIN_HEIGHT: u16 = 4;
 
@@ -31,17 +37,41 @@ pub(crate) struct Page<'a> {
     /// The folder that has to be completely scanned for the total to be right.
     pub(crate) scanned: Entry<'a>,
     pub(crate) keys: &'a [&'a str],
+    pub(crate) selection: &'a Selection,
 }
 
 impl Page<'_> {
     /// Draws the page, using `list` for the space left in the middle. A single
-    /// row holds only the title and the total.
+    /// row holds only the title and the total, or else the selection.
     pub(crate) fn draw(self, scan: &Scan, frame: &mut Frame, list: impl FnOnce(&mut Frame, Rect)) {
         let area = frame.area();
         if area.is_empty() {
             return;
         }
         let total = |max| status::total(self.total, &self.scanned, scan, self.subject, max);
+        let selected = self.selection.line(scan, area.width);
+        let note = self.selection.note();
+        if area.height == 1 && (selected.is_some() || note.is_some()) {
+            let line = match (selected, note) {
+                (Some(_), Some(note)) => {
+                    // Only the note is ever cut to make room.
+                    let max = area.width.min(SHORT_SELECTION);
+                    let mut line = self.selection.line(scan, max).unwrap_or_default();
+                    let left = usize::from(area.width).saturating_sub(text::width(&line) + 2);
+                    if left > 0 {
+                        line += ". ";
+                        line += &keep_start(&note, left as u16);
+                    }
+                    line
+                }
+                (selected, note) => {
+                    let line = selected.or(note).unwrap_or_default();
+                    keep_start(&line, area.width)
+                }
+            };
+            frame.render_widget(line.bold(), area);
+            return;
+        }
         if area.height == 1 {
             // Where both don't fit, the total matters more.
             let total = total((area.width / 3).max(TOTAL_MIN_WIDTH).min(area.width));
@@ -58,10 +88,14 @@ impl Page<'_> {
             frame.render_widget(Line::from(total), right);
             return;
         }
-        let [title, middle, progress, bottom] = Layout::vertical([
-            Constraint::Length(1),
+        let selected_height = u16::from(selected.is_some());
+        let has_title = selected.is_none() || area.height >= TITLE_MIN_HEIGHT;
+        let has_progress = area.height >= PROGRESS_MIN_HEIGHT + selected_height;
+        let [title, middle, progress, selection, bottom] = Layout::vertical([
+            Constraint::Length(u16::from(has_title)),
             Constraint::Fill(1),
-            Constraint::Length(u16::from(area.height >= PROGRESS_MIN_HEIGHT)),
+            Constraint::Length(u16::from(has_progress)),
+            Constraint::Length(selected_height),
             Constraint::Length(1),
         ])
         .areas(area);
@@ -69,8 +103,18 @@ impl Page<'_> {
         if !middle.is_empty() {
             list(frame, middle);
         }
-        let line = keep_start(&status::scan(scan, self.subject), progress.width);
-        frame.render_widget(Line::from(line), progress);
+        frame.render_widget(selected.unwrap_or_default().bold(), selection);
+        if let Some(note) = note {
+            // It matters more than what it takes the place of.
+            let area = if has_progress { progress } else { bottom };
+            frame.render_widget(keep_start(&note, area.width).bold(), area);
+            if !has_progress {
+                return;
+            }
+        } else {
+            let line = keep_start(&status::scan(scan, self.subject), progress.width);
+            frame.render_widget(Line::from(line), progress);
+        }
         footer::draw(&total(bottom.width), self.keys, frame, bottom);
     }
 

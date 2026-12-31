@@ -10,13 +10,15 @@ use ratatui::text::{Line, Text};
 use crate::list::List;
 use crate::pace::Pace;
 use crate::page::{self, Name, Page};
+use crate::selection::Selection;
 use crate::status::{self, Subject};
 use crate::text::{self, keep_end, keep_start, printable};
 
-const KEYS: [&str; 7] = [
+const KEYS: [&str; 8] = [
     "↑↓ move",
     "→ open",
     "← up",
+    "Space select",
     "d delete",
     "Tab reclaimable",
     "s summary",
@@ -96,7 +98,7 @@ impl Browser {
         }
     }
 
-    pub(crate) fn draw(&mut self, scan: &Scan, frame: &mut Frame) {
+    pub(crate) fn draw(&mut self, scan: &Scan, selection: &Selection, frame: &mut Frame) {
         let folder = scan.tree().entry(self.folder);
         let title = if self.lists_locations() {
             "Folders checked for developer caches".into()
@@ -110,11 +112,14 @@ impl Browser {
             total: folder.size,
             scanned: folder,
             keys: &KEYS,
+            selection,
         };
-        page.draw(scan, frame, |frame, area| self.draw_list(scan, frame, area));
+        page.draw(scan, frame, |frame, area| {
+            self.draw_list(scan, selection, frame, area)
+        });
     }
 
-    fn draw_list(&mut self, scan: &Scan, frame: &mut Frame, area: Rect) {
+    fn draw_list(&mut self, scan: &Scan, selection: &Selection, frame: &mut Frame, area: Rect) {
         let tree = scan.tree();
         let folder = tree.entry(self.folder);
         let mut area = area;
@@ -138,7 +143,9 @@ impl Browser {
             keep_start
         };
         self.list.draw(frame, area, |id, width| {
-            row(&tree.entry(id), folder.size, scan.state(), cut, width)
+            let entry = tree.entry(id);
+            let mark = selection.mark(&entry, scan.state());
+            row(&entry, mark, folder.size, scan.state(), cut, width)
         });
     }
 
@@ -173,12 +180,13 @@ fn sorted(tree: &Tree, folder: EntryId) -> Vec<EntryId> {
 /// One entry as a line, with its first column free.
 fn row(
     entry: &Entry,
+    mark: char,
     total: u64,
     state: ScanState,
     cut: fn(&str, u16) -> String,
     width: u16,
 ) -> Line<'static> {
-    let start = page::size_and_bar(status::mark(entry, state), entry.size, total, width);
+    let start = page::size_and_bar(mark, entry.size, total, width);
     let name = Name {
         text: &printable(entry.name),
         cut,

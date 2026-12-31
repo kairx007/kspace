@@ -8,6 +8,7 @@ mod pace;
 mod page;
 mod panel;
 mod reclaimable;
+mod selection;
 mod status;
 mod summary;
 mod text;
@@ -17,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use std::{panic, thread};
 
-use kspace_core::{Deleter, Scan};
+use kspace_core::{Deleter, EntryId, Scan};
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
 };
@@ -28,6 +29,7 @@ use ratatui::{DefaultTerminal, Frame};
 use crate::browser::Browser;
 use crate::panel::{Next, Panel};
 use crate::reclaimable::ReclaimableView;
+use crate::selection::Selection;
 use crate::status::Subject;
 use crate::summary::Summary;
 pub use crate::text::printable;
@@ -52,6 +54,8 @@ pub struct App {
     view: View,
     browser: Browser,
     reclaimable: ReclaimableView,
+    /// The same in all views.
+    selection: Selection,
     /// Shown instead of the view while it is open.
     summary: Option<Summary>,
     /// Shown instead of anything else while it is open.
@@ -86,6 +90,7 @@ impl App {
         Self {
             browser: Browser::new(scan.tree(), subject),
             reclaimable: ReclaimableView::new(&scan, subject),
+            selection: Selection::default(),
             view,
             subject,
             clock: SystemTime::now,
@@ -113,6 +118,9 @@ impl App {
     /// Takes in new results and tells whether there were any.
     pub fn update(&mut self) -> bool {
         let changed = self.scan.update();
+        if changed {
+            self.selection.refresh(&self.scan);
+        }
         self.browser.refresh(&self.scan, changed);
         // Otherwise it catches up when it is shown.
         if self.view == View::Reclaimable {
@@ -128,6 +136,9 @@ impl App {
             return changed;
         };
         let panel_changed = panel.update(&self.scan, &*self.deleter);
+        if panel_changed && let Some(results) = panel.results() {
+            self.selection.settle(&self.scan, results);
+        }
         self.should_quit |= panel.can_quit();
         changed || panel_changed
     }
@@ -135,10 +146,15 @@ impl App {
     pub fn press(&mut self, key: KeyEvent) {
         use KeyCode::{Char, Down, Enter, Esc, Left, Right, Tab, Up};
         self.key_pressed = true;
+        self.selection.key_pressed();
         if let Some(panel) = &mut self.panel {
             match panel.press(key, &*self.deleter, (self.timer)()) {
                 Next::Stay => {}
-                Next::Close => self.panel = None,
+                Next::Close => {
+                    self.selection
+                        .acknowledge(&self.scan, panel.left_out_shown());
+                    self.panel = None;
+                }
                 Next::Quit => self.should_quit = true,
             }
         } else if key.code == Char('q') {
@@ -157,6 +173,10 @@ impl App {
         } else if key.code == Char('d') {
             if panel::is_plain(key) {
                 self.open_panel(key.code);
+            }
+        } else if key.code == Char(' ') {
+            if panel::is_plain(key) {
+                self.select();
             }
         } else {
             let scan = &self.scan;
@@ -182,15 +202,47 @@ impl App {
         }
     }
 
-    /// Asks how to delete what is at the cursor, if that is anything on the
-    /// disk.
+    /// Asks how to delete the selection, or else what is at the cursor, if that
+    /// is anything on the disk.
     fn open_panel(&mut self, key: KeyCode) {
-        let id = match self.view {
+        let now = (self.timer)();
+        if !self.selection.is_empty() {
+            self.panel = Some(Panel::open_selection(
+                &self.scan,
+                self.selection.items(),
+                self.selection.dropped(),
+                &*self.deleter,
+                key,
+                now,
+            ));
+            return;
+        }
+        self.panel = self
+            .at_cursor()
+            .map(|id| Panel::open(&self.scan, id, &*self.deleter, key, now));
+    }
+
+    /// Selects the item at the cursor or clears it, and otherwise says why not.
+    fn select(&mut self) {
+        match self.at_cursor() {
+            Some(id) => self.selection.toggle(&self.scan, id),
+            None if self.view == View::Reclaimable
+                && self.reclaimable.lists_categories()
+                && self.scan.reclaimable().next().is_some() =>
+            {
+                self.selection
+                    .explain("Open a category to select items in it");
+            }
+            None => self.selection.explain("Nothing here to select"),
+        }
+    }
+
+    /// The entry at the cursor, if that is anything on the disk.
+    fn at_cursor(&self) -> Option<EntryId> {
+        match self.view {
             View::Browser => self.browser.entry(),
             View::Reclaimable => self.reclaimable.item(),
-        };
-        let now = (self.timer)();
-        self.panel = id.map(|id| Panel::open(&self.scan, id, &*self.deleter, key, now));
+        }
     }
 
     /// Shows the other view as it was left. An open summary closes, so that
@@ -220,8 +272,11 @@ impl App {
             return;
         }
         match self.view {
-            View::Browser => self.browser.draw(&self.scan, frame),
-            View::Reclaimable => self.reclaimable.draw(&self.scan, (self.clock)(), frame),
+            View::Browser => self.browser.draw(&self.scan, &self.selection, frame),
+            View::Reclaimable => {
+                self.reclaimable
+                    .draw(&self.scan, &self.selection, (self.clock)(), frame)
+            }
         }
     }
 }
